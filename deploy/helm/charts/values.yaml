@@ -213,6 +213,7 @@ lvmController:
   #       readOnly: true
   extraVolumes: []
   extraVolumeMounts: []
+  labels: {}
   priorityClass:
     create: true
     name: lvm-localpv-csi-controller-critical
