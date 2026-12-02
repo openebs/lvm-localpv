@@ -82,7 +82,7 @@ jobs:
         run: make verify-go-version
 
       - name: Helm tool installer
-        uses: Azure/setup-helm@v5.0.1
+        uses: Azure/setup-helm@v5.1.0
 
       - name: Verify kubegen
         run: make verify-kubegen
