@@ -1,0 +1,3 @@
+make NodePublishVolume idempotent for block volumes
+
+a repeated NodePublishVolume for a block volume no longer stacks a second bind mount on the target; it returns success when the target is already this volume's device and an error when the target is a mount point for a different device
