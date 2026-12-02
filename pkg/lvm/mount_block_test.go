@@ -1,19 +1,3 @@
-/*
-Copyright 2026 The OpenEBS Authors
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
-
 package lvm
 
 import (
@@ -54,6 +38,57 @@ func TestIsBlockTargetMounted(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("isBlockTargetMounted(%q) = %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsBlockPublished(t *testing.T) {
+	dir := t.TempDir()
+	mountedTarget := filepath.Join(dir, "mounted")
+	otherTarget := filepath.Join(dir, "other")
+	plainTarget := filepath.Join(dir, "plain")
+	missingTarget := filepath.Join(dir, "missing")
+	for _, p := range []string{mountedTarget, otherTarget, plainTarget} {
+		if err := os.WriteFile(p, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fake := mount.NewFakeMounter([]mount.MountPoint{
+		{Device: "/dev/dm-1", Path: mountedTarget},
+		{Device: "/dev/dm-2", Path: otherTarget},
+	})
+
+	const devicePath = "/dev/mapper/vg-lv"
+	ids := map[string]uint64{devicePath: 1, mountedTarget: 1, otherTarget: 2}
+	deviceID := func(p string) (uint64, error) {
+		id, ok := ids[p]
+		if !ok {
+			return 0, os.ErrNotExist
+		}
+		return id, nil
+	}
+
+	tests := []struct {
+		name    string
+		target  string
+		want    bool
+		wantErr bool
+	}{
+		{"already published to this device", mountedTarget, true, false},
+		{"target is a mount point for another device", otherTarget, false, true},
+		{"existing file that is not a mount point", plainTarget, false, false},
+		{"target that does not exist yet", missingTarget, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := isBlockPublishedWith(fake, tc.target, devicePath, deviceID)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Fatalf("isBlockPublishedWith(%q) = %v, want %v", tc.target, got, tc.want)
 			}
 		})
 	}
