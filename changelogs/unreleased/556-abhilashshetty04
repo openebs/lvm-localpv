@@ -1,0 +1,3 @@
+update the LVMNode volume group stats after every volume create, delete, resize and snapshot operation
+
+The node agent now refreshes the volume group usage in the LVMNode CR right after each lv create/destroy/resize instead of waiting for the next polling interval, so the controller sees up-to-date free capacity sooner
