@@ -473,6 +473,9 @@ func (ns *node) NodeExpandVolume(
 	resizeFS := !isBlockMode && fsType != "btrfs"
 
 	err = lvm.ResizeLVMVolume(vol, resizeFS)
+	if err == nil {
+		lvm.UpdateNodeVGStats()
+	}
 	if err != nil {
 		return nil, status.Errorf(
 			codes.Internal,

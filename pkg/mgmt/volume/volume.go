@@ -183,6 +183,7 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 	if c.isDeletionCandidate(vol) {
 		err = lvm.DestroyVolume(vol)
 		if err == nil {
+			lvm.UpdateNodeVGStats()
 			err = lvm.RemoveVolFinalizer(vol)
 		}
 		return err
@@ -209,6 +210,7 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 	if vol.Spec.VolGroup != "" {
 		err = lvm.CreateVolume(vol)
 		if err == nil {
+			lvm.UpdateNodeVGStats()
 			return lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
 		}
 		klog.Infof("lvm volume %v provisioning failed: %v", vol.Name, err)
@@ -236,6 +238,7 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 				return err
 			}
 			if err = lvm.CreateVolume(vol); err == nil {
+				lvm.UpdateNodeVGStats()
 				return lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
 			}
 		}

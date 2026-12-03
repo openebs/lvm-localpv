@@ -87,6 +87,7 @@ func (c *SnapController) syncSnap(snap *apis.LVMSnapshot) error {
 	if c.isDeletionCandidate(snap) {
 		err = lvm.DestroySnapshot(snap)
 		if err == nil {
+			lvm.UpdateNodeVGStats()
 			err = lvm.RemoveSnapFinalizer(snap)
 		}
 	} else {
@@ -95,6 +96,7 @@ func (c *SnapController) syncSnap(snap *apis.LVMSnapshot) error {
 		if snap.Status.State == lvm.LVMStatusPending {
 			err = lvm.CreateSnapshot(snap)
 			if err == nil {
+				lvm.UpdateNodeVGStats()
 				err = lvm.UpdateSnapInfo(snap)
 			}
 		}
