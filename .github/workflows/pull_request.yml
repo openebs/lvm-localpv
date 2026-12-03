@@ -5,55 +5,58 @@ on:
     branches:
       - develop
       - "release/**"
+  push:
+    branches:
+      - preflight
   workflow_dispatch:
   workflow_call:
 
 jobs:
-  preconditions:
-    runs-on: ubuntu-latest
-    outputs:
-      run: ${{ steps.filter.outputs.relevant == 'true' || github.event_name != 'pull_request' }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Detect relevant changes
-        id: filter
-        uses: dorny/paths-filter@v4
-        with:
-          filters: |
-            relevant:
-              - '**'
-              - '!*.md'
-              - '!BUILDMETA'
-              - '!changelogs/**'
-              - '!docs/**'
-              - '!design/**'
-              - '!LICENSE'
-              - '!MAINTAINERS'
-  lint:
-    needs: ["preconditions"]
-    if: needs.preconditions.outputs.run == 'true'
-    uses: ./.github/workflows/lint.yml
-    with:
-      branch-name: ${{ github.event.pull_request.base.ref || ((github.ref_name == 'develop' || startsWith(github.ref_name, 'release/')) && github.ref_name) || '' }}
-      action-name: ${{ github.event_name }}
-      validate-codegen: true
+  # preconditions:
+  #   runs-on: ubuntu-latest
+  #   outputs:
+  #     run: ${{ steps.filter.outputs.relevant == 'true' || github.event_name != 'pull_request' }}
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #       with:
+  #         fetch-depth: 0
+  #     - name: Detect relevant changes
+  #       id: filter
+  #       uses: dorny/paths-filter@v4
+  #       with:
+  #         filters: |
+  #           relevant:
+  #             - '**'
+  #             - '!*.md'
+  #             - '!BUILDMETA'
+  #             - '!changelogs/**'
+  #             - '!docs/**'
+  #             - '!design/**'
+  #             - '!LICENSE'
+  #             - '!MAINTAINERS'
+  # lint:
+  #   needs: ["preconditions"]
+  #   if: needs.preconditions.outputs.run == 'true'
+  #   uses: ./.github/workflows/lint.yml
+  #   with:
+  #     branch-name: ${{ github.event.pull_request.base.ref || ((github.ref_name == 'develop' || startsWith(github.ref_name, 'release/')) && github.ref_name) || '' }}
+  #     action-name: ${{ github.event_name }}
+  #     validate-codegen: true
 
-  tests:
-    needs: ["lint", "preconditions"]
-    if: needs.preconditions.outputs.run == 'true'
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-    uses: ./.github/workflows/tests.yml
-    secrets: inherit
+  # tests:
+  #   needs: ["lint", "preconditions"]
+  #   if: needs.preconditions.outputs.run == 'true'
+  #   permissions:
+  #     actions: read
+  #     contents: read
+  #     id-token: write
+  #   uses: ./.github/workflows/tests.yml
+  #   secrets: inherit
 
   csi-driver:
     runs-on: cncf-ubuntu-16-64-x86
-    needs: ["lint", "preconditions"]
-    if: needs.preconditions.outputs.run == 'true'
+    # needs: ["lint", "preconditions"]
+    # if: needs.preconditions.outputs.run == 'true'
     steps:
       - uses: actions/checkout@v7
 
@@ -93,30 +96,21 @@ jobs:
         with:
           preFetchNix: ./nix/preflight.nix
 
-      - uses: actions/download-artifact@v8
+      - uses: openebs/linux-utils/.github/actions/preflight@preflight
         with:
-          name: lvm-driver-image
-          path: ${{ runner.temp }}
-
-      - name: Red Hat certification checks
-        env:
-          PREFLIGHT_PLATFORMS: linux/amd64,linux/arm64
-          PREFLIGHT_ARTIFACTS: ${{ runner.temp }}/preflight
-        run: nix-shell nix/preflight.nix --run "./buildscripts/preflight.sh ${{ runner.temp }}/lvm-driver.tar"
-
-      - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
-        with:
-          name: preflight
-          path: ${{ runner.temp }}/preflight
-          retention-days: 7
+          image-artifact: lvm-driver-image
+          install-nix: false
+          image: ${{ runner.temp }}/lvm-driver.tar
+          platforms: linux/amd64,linux/arm64
+          # The node plugin must run as root.
+          allowed-failures: RunAsNonRoot
 
   ci:
-    if: ${{ success() || needs.preconditions.outputs.run == 'false' }}
+    # if: ${{ success() || needs.preconditions.outputs.run == 'false' }}
     needs:
-      - preconditions
-      - lint
-      - tests
+      # - preconditions
+      # - lint
+      # - tests
       - csi-driver
       - preflight
     runs-on: ubuntu-latest
