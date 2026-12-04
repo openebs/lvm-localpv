@@ -25,9 +25,11 @@ import (
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	klog "k8s.io/klog/v2"
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
+	"github.com/openebs/lvm-localpv/pkg/builder/nodebuilder"
 	"github.com/openebs/lvm-localpv/pkg/builder/snapbuilder"
 	"github.com/openebs/lvm-localpv/pkg/builder/volbuilder"
 )
@@ -333,4 +335,31 @@ func RemoveSnapFinalizer(snap *apis.LVMSnapshot) error {
 
 	_, err := snapbuilder.NewKubeclient().WithNamespace(LvmNamespace).Update(snap)
 	return err
+}
+
+// UpdateNodeVGStats refreshes the volume group usage reported in this node's
+// LVMNode CR. It is called after lv create/destroy/resize so the controller
+// does not have to wait for the next node polling interval to see the change.
+//
+// This is best effort: failures are logged and not returned, since the
+// periodic node sync will eventually correct the CR.
+func UpdateNodeVGStats() {
+	vgs, err := ListLVMVolumeGroup(true)
+	if err != nil {
+		klog.Warningf("failed to list volume groups for lvmnode update: %v", err)
+		return
+	}
+	kc := nodebuilder.NewKubeclient().WithNamespace(LvmNamespace)
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		node, err := kc.Get(NodeID, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		node.VolumeGroups = vgs
+		_, err = kc.Update(node)
+		return err
+	})
+	if err != nil {
+		klog.Warningf("failed to update lvmnode %s/%s volume groups: %v", LvmNamespace, NodeID, err)
+	}
 }
