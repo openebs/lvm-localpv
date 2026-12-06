@@ -17,7 +17,9 @@ limitations under the License.
 package tests
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo"
@@ -37,89 +39,56 @@ import (
 
 const (
 	// placementVgPattern matches the dedicated volume groups created by the
-	// placement suite: lvmpv-s0, lvmpv-s1 and lvmpv-s2.
+	// placement specs: lvmpv-s0, lvmpv-s1 and lvmpv-s2.
 	placementVgPattern = "^lvmpv-s[0-9]+$"
 
 	// placementVgSize is the size in GiB of each loop-device backed VG. It is
-	// generous enough for the concurrent scenario (10 x 5GiB spread over 3
-	// VGs) without relying on thin provisioning.
+	// generous enough for the concurrent spec (10 x 5GiB spread over 3 VGs)
+	// without relying on thin provisioning.
 	placementVgSize = 40
 
 	placementBindTimeout          = 240 * time.Second
 	placementVolumeReadyTimeout   = 120 * time.Second
 	placementPendingWindow        = 45 * time.Second
 	placementNodeSyncTimeout      = 180 * time.Second
-	placementConcurrentClaimCount = 10
+	placementExhaustedEventWindow = 180 * time.Second
+	placementConcurrentClaims     = 10
 )
 
-// placementPolicyTest exercises group-aware volume placement end to end.
+// The placement specs below share the following assumptions and conventions.
 //
 // Single-node assumption: the e2e cluster is single-node (minikube in CI), so
 // every dedicated volume group lives on that node. Placement policies are
 // evaluated inside the node agent against the volume groups of that node; with
-// a single node, anti-affinity therefore means "a distinct volume group on the
-// same node", which is what the cases below assert.
+// a single node, anti-affinity means "a distinct volume group on the same
+// node", which is what every spec below asserts.
 //
-// Each scenario uses its own placement group so the controller's in-memory
-// reservations and 24h tombstones never leak into another scenario.
-//
-// The scenarios that need three candidate volume groups run after lvmpv-s2 is
-// added; the two early scenarios run while only lvmpv-s0 and lvmpv-s1 exist so
-// the exhaustion cases see exactly two candidates. The VGs and the storage
-// class are removed from defers at the end.
-func placementPolicyTest() {
-	vgNames := []string{"lvmpv-s0", "lvmpv-s1"}
-	devices := make([]string, 0, 3)
-	for _, name := range vgNames {
-		devices = append(devices, setupVg(placementVgSize, name))
-	}
-	defer func() {
-		for i := len(vgNames) - 1; i >= 0; i-- {
-			cleanupVg(devices[i], vgNames[i])
-		}
-	}()
-
-	// The controller scheduler picks nodes from the LVMNode CR, which the
-	// node agent refreshes on its polling interval. Wait for the new VGs to
-	// be published instead of relying on that interval per scenario.
-	waitForPlacementLVMNodeVgs(vgNames...)
-
-	mainSc := createPlacementStorageClass(placementVgPattern)
-	defer deletePlacementStorageClass(mainSc.Name)
-
-	// Two-VG window: anti-affinity basics and both exhaustion cases.
-	ginkgo.By("###Running placement anti-affinity basic test###",
-		func() { placementAntiAffinityBasicTest(mainSc.Name) })
-	ginkgo.By("###Running placement exhaustion test###",
-		func() { placementExhaustedTest(mainSc.Name) })
-	ginkgo.By("###Running placement two-VG replacement pending test###",
-		func() { placementTwoVgReplacementPendingTest(mainSc.Name) })
-
-	// Add the third VG for the scenarios that need a free candidate.
-	vgNames = append(vgNames, "lvmpv-s2")
-	devices = append(devices, setupVg(placementVgSize, "lvmpv-s2"))
-	waitForPlacementLVMNodeVgs("lvmpv-s2")
-
-	ginkgo.By("###Running placement tombstone migration test###",
-		func() { placementTombstoneMigrationTest(mainSc.Name) })
-	ginkgo.By("###Running placement concurrent test###",
-		func() { placementConcurrentTest(mainSc.Name) })
-	ginkgo.By("###Running placement no-annotation regression test###",
-		func() { placementNoAnnotationRegressionTest(mainSc.Name) })
-}
+// Every spec is self-contained: it creates its own loop-device VGs and its own
+// storage class, uses a scenario-unique placement group, and tears down PVCs,
+// storage class and VGs from defers so a failure cannot leak into the next
+// spec. The VG slice is appended to before vgcreate runs, so cleanup also
+// releases a device whose VG creation failed.
 
 // placementAntiAffinityBasicTest checks that two claims of an
-// anti-affinity-required group land on two distinct volume groups.
-func placementAntiAffinityBasicTest(scName string) {
+// anti-affinity-required group land on two distinct volume groups. It uses
+// three VGs so the policy has more candidates than claims.
+func placementAntiAffinityBasicTest() {
 	const group = "placement-basic"
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0", "lvmpv-s1", "lvmpv-s2")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
+
+	scClass := createPlacementStorageClass("basic", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
 	names := []string{
 		"lvmpv-placement-basic-a",
 		"lvmpv-placement-basic-b",
 	}
-
 	vols := make([]*lvmapi.LVMVolume, 0, len(names))
 	for _, name := range names {
-		createPlacementPVC(newPlacementPVC(name, scName, group,
+		createPlacementPVC(newPlacementPVC(name, scClass.Name, group,
 			lvmapi.PlacementAntiAffinityRequired))
 		defer deletePlacementPVC(name)
 	}
@@ -139,16 +108,24 @@ func placementAntiAffinityBasicTest(scName string) {
 
 // placementTombstoneMigrationTest checks that a replacement volume avoids both
 // the live peer's volume group and the deleted volume's tombstoned group. With
-// three VGs and two anti-affinity volumes, the replacement must land on the
-// third one.
-func placementTombstoneMigrationTest(scName string) {
+// exactly three VGs and two initial anti-affinity volumes, the two initial
+// volumes occupy lvmpv-s0 and lvmpv-s1 in the deterministic VG order, so the
+// replacement must land on the only unused VG, lvmpv-s2.
+func placementTombstoneMigrationTest() {
 	const group = "placement-tombstone"
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0", "lvmpv-s1", "lvmpv-s2")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
+
+	scClass := createPlacementStorageClass("tombstone", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
 	first := "lvmpv-placement-tombstone-a"
 	peer := "lvmpv-placement-tombstone-b"
 	replacement := "lvmpv-placement-tombstone-a2"
-
 	for _, name := range []string{first, peer} {
-		createPlacementPVC(newPlacementPVC(name, scName, group,
+		createPlacementPVC(newPlacementPVC(name, scClass.Name, group,
 			lvmapi.PlacementAntiAffinityRequired))
 		defer deletePlacementPVC(name)
 	}
@@ -159,13 +136,18 @@ func placementTombstoneMigrationTest(scName string) {
 	peerVg := peerVol.Spec.VolGroup
 	gomega.Expect(firstVg).NotTo(gomega.Equal(peerVg),
 		"anti-affinity-required placed both initial volumes in volume group %q", firstVg)
+	// The driver's deterministic VG order fills lvmpv-s0 and lvmpv-s1 first;
+	// the third VG then stays free for the replacement.
+	gomega.Expect([]string{firstVg, peerVg}).To(gomega.ConsistOf("lvmpv-s0", "lvmpv-s1"),
+		"the two initial volumes must occupy lvmpv-s0 and lvmpv-s1, got %q and %q",
+		firstVg, peerVg)
 
 	// Wait for the backend volume as well: the tombstone is recorded before
 	// the LVMVolume finalizer is removed, so a NotFound read here guarantees
 	// that the replacement sees the deleted group as occupied.
 	deletePlacementPVC(first)
 
-	createPlacementPVC(newPlacementPVC(replacement, scName, group,
+	createPlacementPVC(newPlacementPVC(replacement, scClass.Name, group,
 		lvmapi.PlacementAntiAffinityRequired))
 	defer deletePlacementPVC(replacement)
 
@@ -175,83 +157,112 @@ func placementTombstoneMigrationTest(scName string) {
 
 	ginkgo.By(fmt.Sprintf("Placement result: deleted=%s peer=%s replacement=%s",
 		firstVg, peerVg, replacementVg))
-	gomega.Expect(replacementVg).NotTo(gomega.Equal(firstVg),
-		"replacement volume landed on the tombstoned volume group %q", firstVg)
-	gomega.Expect(replacementVg).NotTo(gomega.Equal(peerVg),
-		"replacement volume landed on the live peer's volume group %q", peerVg)
+	gomega.Expect(replacementVg).To(gomega.Equal("lvmpv-s2"),
+		"replacement volume must land on the only unused volume group lvmpv-s2; "+
+			"peer=%q deleted=%q replacement=%q", peerVg, firstVg, replacementVg)
 }
 
 // placementExhaustedTest checks that a third anti-affinity-required claim stays
-// Pending when only two candidate volume groups exist. It must not be bound.
-func placementExhaustedTest(scName string) {
+// Pending when exactly two candidate VGs exist. It also requires evidence that
+// the Pending state is caused by placement exhaustion: a ProvisioningFailed
+// event carrying the driver's "no volume group satisfies placement policy"
+// message.
+func placementExhaustedTest() {
 	const group = "placement-exhausted"
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0", "lvmpv-s1")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
+
+	scClass := createPlacementStorageClass("exhausted", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
 	names := []string{
 		"lvmpv-placement-exhausted-1",
 		"lvmpv-placement-exhausted-2",
 	}
-
 	for _, name := range names {
-		createPlacementPVC(newPlacementPVC(name, scName, group,
+		createPlacementPVC(newPlacementPVC(name, scClass.Name, group,
 			lvmapi.PlacementAntiAffinityRequired))
 		defer deletePlacementPVC(name)
 	}
 
 	firstVg := waitForPlacementVolume(waitForPlacementPVCBound(names[0])).Spec.VolGroup
 	secondVg := waitForPlacementVolume(waitForPlacementPVCBound(names[1])).Spec.VolGroup
-	gomega.Expect(firstVg).NotTo(gomega.Equal(secondVg),
-		"the two initial volumes occupied the same volume group %q", firstVg)
+	gomega.Expect([]string{firstVg, secondVg}).To(gomega.ConsistOf("lvmpv-s0", "lvmpv-s1"),
+		"the two initial volumes must fill both candidate volume groups, got %q and %q",
+		firstVg, secondVg)
 
 	// Created last so the two live peers already fill both candidate VGs.
 	third := "lvmpv-placement-exhausted-3"
-	createPlacementPVC(newPlacementPVC(third, scName, group,
+	createPlacementPVC(newPlacementPVC(third, scClass.Name, group,
 		lvmapi.PlacementAntiAffinityRequired))
 	defer deletePlacementPVC(third)
 
 	expectPlacementPVCPending(third)
+	expectPlacementResourceExhaustedEvent(third)
 }
 
 // placementTwoVgReplacementPendingTest documents the consequence of the 24h
 // tombstone retention: with two fully occupied VGs, deleting one volume and
 // re-creating its claim leaves the tombstoned VG and the live peer's VG as the
-// only candidates, so the replacement stays Pending.
-func placementTwoVgReplacementPendingTest(scName string) {
+// only candidates, so the replacement stays Pending with placement-exhaustion
+// evidence.
+func placementTwoVgReplacementPendingTest() {
 	const group = "placement-replacement"
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0", "lvmpv-s1")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
+
+	scClass := createPlacementStorageClass("replacement", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
 	first := "lvmpv-placement-replacement-a"
 	peer := "lvmpv-placement-replacement-b"
 	replacement := "lvmpv-placement-replacement-a2"
-
 	for _, name := range []string{first, peer} {
-		createPlacementPVC(newPlacementPVC(name, scName, group,
+		createPlacementPVC(newPlacementPVC(name, scClass.Name, group,
 			lvmapi.PlacementAntiAffinityRequired))
 		defer deletePlacementPVC(name)
 	}
 
 	firstVg := waitForPlacementVolume(waitForPlacementPVCBound(first)).Spec.VolGroup
 	peerVg := waitForPlacementVolume(waitForPlacementPVCBound(peer)).Spec.VolGroup
-	gomega.Expect(firstVg).NotTo(gomega.Equal(peerVg),
-		"the two initial volumes occupied the same volume group %q", firstVg)
+	gomega.Expect([]string{firstVg, peerVg}).To(gomega.ConsistOf("lvmpv-s0", "lvmpv-s1"),
+		"the two initial volumes must fill both candidate volume groups, got %q and %q",
+		firstVg, peerVg)
 
 	// Deleting the volume records the tombstone that blocks its VG for the
-	// rest of this scenario (retention is 24h).
+	// rest of this spec (retention is 24h).
 	deletePlacementPVC(first)
 
-	createPlacementPVC(newPlacementPVC(replacement, scName, group,
+	createPlacementPVC(newPlacementPVC(replacement, scClass.Name, group,
 		lvmapi.PlacementAntiAffinityRequired))
 	defer deletePlacementPVC(replacement)
 
 	expectPlacementPVCPending(replacement)
+	expectPlacementResourceExhaustedEvent(replacement)
 }
 
 // placementConcurrentTest creates many anti-affinity-preferred claims in quick
-// succession on three VGs and checks that every volume provisions. The policy
-// is best-effort, so the test only requires more than one VG to be used.
-func placementConcurrentTest(scName string) {
+// succession on three VGs and checks that every volume provisions with an even
+// best-effort spread.
+func placementConcurrentTest() {
 	const group = "placement-concurrent"
-	names := make([]string, 0, placementConcurrentClaimCount)
-	for i := 0; i < placementConcurrentClaimCount; i++ {
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0", "lvmpv-s1", "lvmpv-s2")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
+
+	scClass := createPlacementStorageClass("concurrent", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
+	names := make([]string, 0, placementConcurrentClaims)
+	for i := 0; i < placementConcurrentClaims; i++ {
 		name := fmt.Sprintf("lvmpv-placement-concurrent-%d", i)
 		names = append(names, name)
-		createPlacementPVC(newPlacementPVC(name, scName, group,
+		createPlacementPVC(newPlacementPVC(name, scClass.Name, group,
 			lvmapi.PlacementAntiAffinityPreferred))
 		defer deletePlacementPVC(name)
 	}
@@ -263,18 +274,38 @@ func placementConcurrentTest(scName string) {
 		spread[vol.Spec.VolGroup]++
 	}
 
+	min, max := placementConcurrentClaims, 0
+	for _, count := range spread {
+		if count < min {
+			min = count
+		}
+		if count > max {
+			max = count
+		}
+	}
 	ginkgo.By(fmt.Sprintf("anti-affinity-preferred spread over %d volume groups: %v",
 		len(spread), spread))
-	gomega.Expect(len(spread)).To(gomega.BeNumerically(">=", 2),
-		"concurrent anti-affinity-preferred volumes did not spread: %v", spread)
+	gomega.Expect(len(spread)).To(gomega.Equal(3),
+		"concurrent anti-affinity-preferred volumes used %d of 3 volume groups: %v",
+		len(spread), spread)
+	gomega.Expect(max-min).To(gomega.BeNumerically("<=", 1),
+		"anti-affinity-preferred spread is not balanced (min=%d max=%d): %v",
+		min, max, spread)
 }
 
 // placementNoAnnotationRegressionTest checks that a claim without placement
 // annotations provisions as before and freezes no placement onto its volume.
-func placementNoAnnotationRegressionTest(scName string) {
+func placementNoAnnotationRegressionTest() {
 	const name = "lvmpv-placement-legacy"
+	vgs := []placementVg{}
+	defer func() { cleanupPlacementVgs(vgs) }()
+	setupPlacementVgs(&vgs, "lvmpv-s0")
+	waitForPlacementLVMNodeVgs(placementVgNames(vgs)...)
 
-	createPlacementPVC(newPlacementPVC(name, scName, "", ""))
+	scClass := createPlacementStorageClass("legacy", placementVgPattern)
+	defer deletePlacementStorageClass(scClass.Name)
+
+	createPlacementPVC(newPlacementPVC(name, scClass.Name, "", ""))
 	defer deletePlacementPVC(name)
 
 	vol := waitForPlacementVolume(waitForPlacementPVCBound(name))
@@ -282,6 +313,42 @@ func placementNoAnnotationRegressionTest(scName string) {
 		"volume without placement annotations must not carry placement info")
 	gomega.Expect(vol.Spec.VolGroup).NotTo(gomega.BeEmpty(),
 		"volume without placement annotations must still pick a volume group")
+}
+
+// placementVg tracks one loop-device backed volume group so setup and cleanup
+// share a single slice: appending the device before vgcreate means the defer
+// never indexes an array that is shorter than the list of created devices.
+type placementVg struct {
+	name   string
+	device string
+	ready  bool
+}
+
+func setupPlacementVgs(vgs *[]placementVg, names ...string) {
+	for _, name := range names {
+		device := createPV(placementVgSize)
+		*vgs = append(*vgs, placementVg{name: name, device: device})
+		createVg(name, device)
+		(*vgs)[len(*vgs)-1].ready = true
+	}
+}
+
+func cleanupPlacementVgs(vgs []placementVg) {
+	for i := len(vgs) - 1; i >= 0; i-- {
+		vg := vgs[i]
+		if vg.ready {
+			removeVg(vg.name)
+		}
+		removePV(vg.device)
+	}
+}
+
+func placementVgNames(vgs []placementVg) []string {
+	names := make([]string, 0, len(vgs))
+	for _, vg := range vgs {
+		names = append(names, vg.name)
+	}
+	return names
 }
 
 // waitForPlacementLVMNodeVgs blocks until the node agent's LVMNode advertises
@@ -311,10 +378,11 @@ func waitForPlacementLVMNodeVgs(names ...string) {
 }
 
 // createPlacementStorageClass creates an immediately bound storage class whose
-// only parameter is the given vgpattern.
-func createPlacementStorageClass(pattern string) *storagev1.StorageClass {
+// only parameter is the given vgpattern. The generated name is prefixed with
+// the scenario so concurrent or leftover specs cannot collide.
+func createPlacementStorageClass(scenario, pattern string) *storagev1.StorageClass {
 	scClass, err := sc.NewBuilder().
-		WithGenerateName("lvmpv-placement-sc").
+		WithGenerateName("lvmpv-placement-sc-" + scenario).
 		WithParametersNew(map[string]string{"vgpattern": pattern}).
 		WithProvisioner(LocalProvisioner).
 		WithVolumeBindingMode(storagev1.VolumeBindingImmediate).
@@ -410,19 +478,51 @@ func expectPlacementSpec(vol *lvmapi.LVMVolume, group, policy string) {
 		"unexpected placement namespace on lvmvolume %q", vol.Name)
 }
 
-// expectPlacementPVCPending asserts, over a bounded window, that the claim is
-// never bound and no volume is attached to it. Used for the exhaustion cases
-// where waiting for a bind would simply time out much later.
+// expectPlacementResourceExhaustedEvent waits for the external-provisioner's
+// ProvisioningFailed event carrying the driver's placement exhaustion message.
+// This is the stable signal for "the volume cannot be placed" - the LVMVolume
+// CR itself is deleted by the controller before CreateVolume returns the
+// ResourceExhausted error, so polling the CR would race with that deletion.
+func expectPlacementResourceExhaustedEvent(pvcName string) {
+	ginkgo.By(fmt.Sprintf("Verifying the placement ResourceExhausted event for pvc %q", pvcName))
+	gomega.Eventually(func() bool {
+		events, err := K8sClient.CoreV1().Events(OpenEBSNamespace).List(
+			context.Background(),
+			metav1.ListOptions{FieldSelector: "involvedObject.name=" + pvcName},
+		)
+		if err != nil {
+			return false
+		}
+		for _, event := range events.Items {
+			if event.InvolvedObject.Kind != "PersistentVolumeClaim" ||
+				event.InvolvedObject.Name != pvcName {
+				continue
+			}
+			if event.Reason != "ProvisioningFailed" {
+				continue
+			}
+			if strings.Contains(event.Message, "no volume group satisfies placement policy") {
+				return true
+			}
+		}
+		return false
+	}, placementExhaustedEventWindow, 5*time.Second).Should(gomega.BeTrue(),
+		"no ProvisioningFailed event with a placement ResourceExhausted message for pvc %q", pvcName)
+}
+
+// expectPlacementPVCPending asserts, over a bounded window, that the claim stays
+// Pending and has no volume attached. Transient Get errors do not invalidate
+// the assertion; only a NotFound or a different phase does.
 func expectPlacementPVCPending(name string) {
 	ginkgo.By(fmt.Sprintf("Verifying pvc %q stays Pending", name))
 	gomega.Consistently(func() bool {
 		claim, err := PVCClient.WithNamespace(OpenEBSNamespace).Get(name, metav1.GetOptions{})
 		if err != nil {
-			return false
+			return !k8serrors.IsNotFound(err)
 		}
-		return claim.Status.Phase != corev1.ClaimBound && claim.Spec.VolumeName == ""
+		return claim.Status.Phase == corev1.ClaimPending && claim.Spec.VolumeName == ""
 	}, placementPendingWindow, 5*time.Second).Should(gomega.BeTrue(),
-		"pvc %q unexpectedly bound although no volume group satisfies its placement policy", name)
+		"pvc %q unexpectedly left Pending although no volume group satisfies its placement policy", name)
 }
 
 // deletePlacementPVC deletes a claim and, when it was bound, waits for its
