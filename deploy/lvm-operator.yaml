@@ -105,6 +105,38 @@ spec:
                   OwnerNodeID can not be edited after the volume has been provisioned.
                 minLength: 1
                 type: string
+              placement:
+                description: |-
+                  Placement captures group-aware placement intent declared on the PVC and
+                  resolved by the controller at provision time. Immutable after provisioning.
+                properties:
+                  group:
+                    description: Group is the placement group name copied from the
+                      PVC annotation.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  namespace:
+                    description: |-
+                      Namespace is the namespace of the PVC that declared the placement group.
+                      Groups are isolated per namespace.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  policy:
+                    description: Policy is the resolved placement policy.
+                    enum:
+                    - affinity-required
+                    - affinity-preferred
+                    - anti-affinity-required
+                    - anti-affinity-preferred
+                    type: string
+                required:
+                - group
+                - namespace
+                - policy
+                type: object
               qos:
                 description: |-
                   QoS contains VAC realization based on cgroup v2 io controller.
