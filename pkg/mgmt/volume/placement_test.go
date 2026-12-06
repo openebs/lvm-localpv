@@ -63,12 +63,21 @@ func testTypedVol(name, uid, node, vg string, p *apis.PlacementInfo) *apis.LVMVo
 	}
 }
 
+// testVolSpec holds the LVMVolume identity fields read by buildPeerStats.
+type testVolSpec struct {
+	name  string
+	uid   string
+	node  string
+	vg    string
+	state string
+}
+
 // testUnstructuredVol mirrors what the dynamic informer hands back to the
 // node agent. Only the fields read by buildPeerStats are populated.
-func testUnstructuredVol(name, uid, node, vg, state string, p *apis.PlacementInfo) *unstructured.Unstructured {
+func testUnstructuredVol(s testVolSpec, p *apis.PlacementInfo) *unstructured.Unstructured {
 	spec := map[string]interface{}{
-		"ownerNodeID": node,
-		"volGroup":    vg,
+		"ownerNodeID": s.node,
+		"volGroup":    s.vg,
 		"vgPattern":   ".*",
 		"capacity":    "1Gi",
 	}
@@ -83,12 +92,12 @@ func testUnstructuredVol(name, uid, node, vg, state string, p *apis.PlacementInf
 		"apiVersion": "local.openebs.io/v1alpha1",
 		"kind":       "LVMVolume",
 		"metadata": map[string]interface{}{
-			"name":      name,
+			"name":      s.name,
 			"namespace": testCRNamespace,
-			"uid":       uid,
+			"uid":       s.uid,
 		},
 		"spec":   spec,
-		"status": map[string]interface{}{"state": state},
+		"status": map[string]interface{}{"state": s.state},
 	}}
 }
 
@@ -406,24 +415,24 @@ func TestBuildPeerStats(t *testing.T) {
 	vols := []*unstructured.Unstructured{
 		// The volume being placed must never count itself, even though the
 		// informer may already contain it.
-		testUnstructuredVol("vol-self", "uid-self", "node-a", "vg-a", "Pending", p),
+		testUnstructuredVol(testVolSpec{"vol-self", "uid-self", "node-a", "vg-a", "Pending"}, p),
 		// Same node: occupied VG.
-		testUnstructuredVol("vol-ready", "uid-1", "node-a", "vg-a", "Ready", p),
+		testUnstructuredVol(testVolSpec{"vol-ready", "uid-1", "node-a", "vg-a", "Ready"}, p),
 		// Other node: counted globally, not locally.
-		testUnstructuredVol("vol-remote", "uid-2", "node-b", "vg-b", "Ready", p),
+		testUnstructuredVol(testVolSpec{"vol-remote", "uid-2", "node-b", "vg-b", "Ready"}, p),
 		// Pending/Failed still occupy the VG they wrote.
-		testUnstructuredVol("vol-pending", "uid-3", "node-a", "vg-a", "Pending", p),
-		testUnstructuredVol("vol-failed", "uid-4", "node-a", "vg-a", "Failed", p),
+		testUnstructuredVol(testVolSpec{"vol-pending", "uid-3", "node-a", "vg-a", "Pending"}, p),
+		testUnstructuredVol(testVolSpec{"vol-failed", "uid-4", "node-a", "vg-a", "Failed"}, p),
 		// Same node without a VG: unassigned peer.
-		testUnstructuredVol("vol-unassigned", "uid-5", "node-a", "", "Pending", p),
+		testUnstructuredVol(testVolSpec{"vol-unassigned", "uid-5", "node-a", "", "Pending"}, p),
 		// Other group, same claim namespace.
-		testUnstructuredVol("vol-other-group", "uid-6", "node-a", "vg-c", "Ready",
+		testUnstructuredVol(testVolSpec{"vol-other-group", "uid-6", "node-a", "vg-c", "Ready"},
 			testPlacement("g2", testClaimNamespace, apis.PlacementAffinityRequired)),
 		// Same group name, other claim namespace.
-		testUnstructuredVol("vol-other-ns", "uid-7", "node-a", "vg-d", "Ready",
+		testUnstructuredVol(testVolSpec{"vol-other-ns", "uid-7", "node-a", "vg-d", "Ready"},
 			testPlacement(testGroup, "team-b", apis.PlacementAffinityRequired)),
 		// Not a placement volume at all.
-		testUnstructuredVol("vol-no-placement", "uid-8", "node-a", "vg-e", "Ready", nil),
+		testUnstructuredVol(testVolSpec{"vol-no-placement", "uid-8", "node-a", "vg-e", "Ready"}, nil),
 	}
 
 	got := buildPeerStats(vols, self)
@@ -457,17 +466,17 @@ func TestPlacementGroupIndexFunc(t *testing.T) {
 	}{
 		{
 			name: "uses claim namespace not CR namespace",
-			obj:  testUnstructuredVol("vol-1", "uid-1", "node-a", "vg-a", "Ready", testPlacement("g1", "team-a", apis.PlacementAffinityRequired)),
+			obj:  testUnstructuredVol(testVolSpec{"vol-1", "uid-1", "node-a", "vg-a", "Ready"}, testPlacement("g1", "team-a", apis.PlacementAffinityRequired)),
 			want: []string{"team-a/g1"},
 		},
 		{
 			name: "no placement key",
-			obj:  testUnstructuredVol("vol-1", "uid-1", "node-a", "vg-a", "Ready", nil),
+			obj:  testUnstructuredVol(testVolSpec{"vol-1", "uid-1", "node-a", "vg-a", "Ready"}, nil),
 			want: nil,
 		},
 		{
 			name: "empty group yields no key",
-			obj:  testUnstructuredVol("vol-1", "uid-1", "node-a", "vg-a", "Ready", testPlacement("", "team-a", apis.PlacementAffinityRequired)),
+			obj:  testUnstructuredVol(testVolSpec{"vol-1", "uid-1", "node-a", "vg-a", "Ready"}, testPlacement("", "team-a", apis.PlacementAffinityRequired)),
 			want: nil,
 		},
 		{
@@ -732,8 +741,8 @@ func TestReadOccupancy(t *testing.T) {
 
 	t.Run("merges live peers and reservations with UID dedup", func(t *testing.T) {
 		live := []*unstructured.Unstructured{
-			testUnstructuredVol("peer-a", "uid-1", "node-a", "vg-a", "Ready", p),
-			testUnstructuredVol("peer-b", "uid-2", "node-b", "vg-b", "Ready", p),
+			testUnstructuredVol(testVolSpec{"peer-a", "uid-1", "node-a", "vg-a", "Ready"}, p),
+			testUnstructuredVol(testVolSpec{"peer-b", "uid-2", "node-b", "vg-b", "Ready"}, p),
 		}
 
 		mem, _ := newTestPlacementMemory()
