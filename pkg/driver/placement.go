@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -52,6 +53,12 @@ var (
 		lvmapi.PlacementAntiAffinityRequired,
 		lvmapi.PlacementAntiAffinityPreferred,
 	}
+
+	// placementDisabledNoPVCNameWarned / placementDisabledNoPVCNamespaceWarned
+	// make the "placement silently disabled" warnings once-per-process events
+	// instead of logging on every CreateVolume call.
+	placementDisabledNoPVCNameWarned      atomic.Bool
+	placementDisabledNoPVCNamespaceWarned atomic.Bool
 )
 
 // resolveVolumePlacement reads the placement declaration from the PVC of the
@@ -68,13 +75,17 @@ func resolveVolumePlacement(
 	// claim to inspect; placement stays inert and the volume is placed exactly
 	// as before. This requires --extra-create-metadata on the provisioner.
 	if params.PVCName == "" {
-		klog.Warningf("volume placement is disabled: the CreateVolume request " +
-			"has no PVC name, enable --extra-create-metadata on the external-provisioner")
+		if !placementDisabledNoPVCNameWarned.Swap(true) {
+			klog.Warningf("volume placement is disabled: the CreateVolume request " +
+				"has no PVC name, enable --extra-create-metadata on the external-provisioner")
+		}
 		return nil, nil
 	}
 	if params.PVCNamespace == "" {
-		klog.Warningf("volume placement is disabled: the CreateVolume request " +
-			"has no PVC namespace, enable --extra-create-metadata on the external-provisioner")
+		if !placementDisabledNoPVCNamespaceWarned.Swap(true) {
+			klog.Warningf("volume placement is disabled: the CreateVolume request " +
+				"has no PVC namespace, enable --extra-create-metadata on the external-provisioner")
+		}
 		return nil, nil
 	}
 

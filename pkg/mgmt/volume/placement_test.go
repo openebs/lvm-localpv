@@ -18,8 +18,10 @@ package volume
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -99,6 +101,22 @@ func testUnstructuredVol(s testVolSpec, p *apis.PlacementInfo) *unstructured.Uns
 		"spec":   spec,
 		"status": map[string]interface{}{"state": s.state},
 	}}
+}
+
+// testUnstructuredVolAt mirrors testUnstructuredVol but also sets the
+// creation timestamp used by the oldest-first unassigned peer election.
+func testUnstructuredVolAt(s testVolSpec, p *apis.PlacementInfo, created time.Time) *unstructured.Unstructured {
+	u := testUnstructuredVol(s, p)
+	u.SetCreationTimestamp(metav1.Time{Time: created})
+	return u
+}
+
+// testTypedVolAt builds the typed, still-unassigned "self" volume with a
+// creation timestamp.
+func testTypedVolAt(name, uid, node string, p *apis.PlacementInfo, created time.Time) *apis.LVMVolume {
+	vol := testTypedVol(name, uid, node, "", p)
+	vol.CreationTimestamp = metav1.Time{Time: created}
+	return vol
 }
 
 func vgNames(vgs []apis.VolumeGroup) []string {
@@ -258,24 +276,80 @@ func TestApplyPlacementPolicy(t *testing.T) {
 			want: []string{},
 		},
 
-		// Unassigned same-node peers must make the caller requeue.
+		// Unassigned same-node peers must make the caller requeue, but only
+		// while an older unassigned peer is still ahead: the elected leader
+		// itself must proceed or the group would livelock.
 		{
-			name:      "affinity-required unassigned peer retries",
+			name:      "affinity-required older unassigned peer retries",
 			policy:    apis.PlacementAffinityRequired,
-			stats:     peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			stats:     peerStats{LocalUnassigned: 1, UnassignedAhead: true, GlobalTotal: 1},
 			wantRetry: true,
 		},
 		{
-			name:      "anti-affinity-required unassigned peer retries",
+			name:      "anti-affinity-required older unassigned peer retries",
 			policy:    apis.PlacementAntiAffinityRequired,
-			stats:     peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			stats:     peerStats{LocalUnassigned: 1, UnassignedAhead: true, GlobalTotal: 1},
 			wantRetry: true,
 		},
 		{
-			name:      "affinity-preferred unassigned peer retries",
+			name:      "affinity-preferred older unassigned peer retries",
 			policy:    apis.PlacementAffinityPreferred,
-			stats:     peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			stats:     peerStats{LocalUnassigned: 1, UnassignedAhead: true, GlobalTotal: 1},
 			wantRetry: true,
+		},
+		{
+			name:   "affinity-required unassigned leader anchors first volume",
+			policy: apis.PlacementAffinityRequired,
+			stats:  peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			want:   allByFree,
+		},
+		{
+			name:   "anti-affinity-required unassigned leader anchors first volume",
+			policy: apis.PlacementAntiAffinityRequired,
+			stats:  peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			want:   allByFree,
+		},
+		{
+			name:   "affinity-preferred unassigned leader anchors first volume",
+			policy: apis.PlacementAffinityPreferred,
+			stats:  peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			want:   allByFree,
+		},
+		{
+			name:   "anti-affinity-preferred unassigned leader anchors first volume",
+			policy: apis.PlacementAntiAffinityPreferred,
+			stats:  peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			want:   allByFree,
+		},
+		{
+			// Leading the unassigned peers must not bypass a tombstone:
+			// anti-affinity still excludes the deleted VG.
+			name:    "anti-affinity-required leader still excludes tombstoned vg",
+			policy:  apis.PlacementAntiAffinityRequired,
+			stats:   peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			deleted: map[string]int{"vg-small": 1},
+			want:    []string{"vg-big", "vg-mid"},
+		},
+		{
+			// Affinity policies ignore tombstones, so the leader anchors.
+			name:    "affinity-required leader ignores tombstone",
+			policy:  apis.PlacementAffinityRequired,
+			stats:   peerStats{LocalUnassigned: 1, GlobalTotal: 1},
+			deleted: map[string]int{"vg-small": 1},
+			want:    allByFree,
+		},
+		{
+			// A newer unassigned peer behind the leader is no reason to
+			// wait once another peer has already picked a VG.
+			name:   "affinity-required leader with assigned peer follows affinity",
+			policy: apis.PlacementAffinityRequired,
+			stats: peerStats{
+				LocalUnassigned: 1,
+				LocalByVg:       map[string]int{"vg-small": 1},
+				GlobalTotal:     2,
+				GlobalAssigned:  1,
+			},
+			want: []string{"vg-small"},
 		},
 
 		// Tombstones must not attract affinity: deleting the last peer must
@@ -439,6 +513,9 @@ func TestBuildPeerStats(t *testing.T) {
 	if got.GlobalTotal != 5 {
 		t.Errorf("GlobalTotal = %d, want 5", got.GlobalTotal)
 	}
+	if got.GlobalAssigned != 4 {
+		t.Errorf("GlobalAssigned = %d, want 4", got.GlobalAssigned)
+	}
 	if got.LocalUnassigned != 1 {
 		t.Errorf("LocalUnassigned = %d, want 1", got.LocalUnassigned)
 	}
@@ -453,6 +530,111 @@ func TestBuildPeerStats(t *testing.T) {
 		}
 		if got := buildPeerStats(vols, nil); got.GlobalTotal != 0 {
 			t.Errorf("expected empty stats for nil self, got %+v", got)
+		}
+	})
+}
+
+func TestUnassignedPeerElection(t *testing.T) {
+	p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAffinityRequired)
+	vgs := []apis.VolumeGroup{
+		testVG("vg-small", "10Gi"),
+		testVG("vg-big", "100Gi"),
+		testVG("vg-mid", "50Gi"),
+	}
+	allByFree := []string{"vg-big", "vg-mid", "vg-small"}
+	older := time.Unix(1_700_000_000, 0)
+	newer := older.Add(time.Minute)
+
+	assertLeaderProceeds := func(t *testing.T, stats peerStats) {
+		t.Helper()
+		if stats.LocalUnassigned != 1 {
+			t.Fatalf("LocalUnassigned = %d, want 1", stats.LocalUnassigned)
+		}
+		if stats.UnassignedAhead {
+			t.Fatalf("UnassignedAhead = true, want false for the leader")
+		}
+		res, err := applyPlacementPolicy(vgs, p, stats, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Retry {
+			t.Fatalf("the elected leader must not retry")
+		}
+		if got := vgNames(res.Vgs); !slices.Equal(got, allByFree) {
+			t.Fatalf("Vgs = %v, want %v (leader anchors the group like a first volume)", got, allByFree)
+		}
+	}
+
+	t.Run("older self is not blocked by a newer unassigned peer", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-self", "node-a", p, older)
+		peer := testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-peer", "node-a", "", "Pending"}, p, newer)
+		assertLeaderProceeds(t, buildPeerStats([]*unstructured.Unstructured{peer}, self))
+	})
+
+	t.Run("newer self waits for the older unassigned peer", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-self", "node-a", p, newer)
+		peer := testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-peer", "node-a", "", "Pending"}, p, older)
+		stats := buildPeerStats([]*unstructured.Unstructured{peer}, self)
+		if !stats.UnassignedAhead {
+			t.Fatalf("UnassignedAhead = false, want true for the newer volume")
+		}
+		res, err := applyPlacementPolicy(vgs, p, stats, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Retry {
+			t.Fatalf("the newer volume must retry instead of guessing a VG")
+		}
+	})
+
+	t.Run("equal timestamps are resolved by UID", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-z", "node-a", p, older)
+		peer := testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-a", "node-a", "", "Pending"}, p, older)
+		if stats := buildPeerStats([]*unstructured.Unstructured{peer}, self); !stats.UnassignedAhead {
+			t.Fatalf("peer uid-a should sort before self uid-z at equal timestamps")
+		}
+
+		self = testTypedVolAt("vol-self", "uid-a", "node-a", p, older)
+		peer = testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-z", "node-a", "", "Pending"}, p, older)
+		assertLeaderProceeds(t, buildPeerStats([]*unstructured.Unstructured{peer}, self))
+	})
+
+	t.Run("other-node unassigned peer does not block", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-self", "node-a", p, newer)
+		peer := testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-peer", "node-b", "", "Pending"}, p, older)
+		stats := buildPeerStats([]*unstructured.Unstructured{peer}, self)
+		if stats.LocalUnassigned != 0 || stats.UnassignedAhead {
+			t.Fatalf("remote unassigned peer must not block: %+v", stats)
+		}
+		res, err := applyPlacementPolicy(vgs, p, stats, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Retry {
+			t.Fatalf("remote unassigned peer must not trigger a retry")
+		}
+	})
+
+	t.Run("other-group and other-namespace unassigned peers do not block", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-self", "node-a", p, newer)
+		peers := []*unstructured.Unstructured{
+			testUnstructuredVolAt(testVolSpec{"vol-other-group", "uid-g", "node-a", "", "Pending"},
+				testPlacement("g2", testClaimNamespace, apis.PlacementAffinityRequired), older),
+			testUnstructuredVolAt(testVolSpec{"vol-other-ns", "uid-n", "node-a", "", "Pending"},
+				testPlacement(testGroup, "team-b", apis.PlacementAffinityRequired), older),
+		}
+		stats := buildPeerStats(peers, self)
+		if stats.GlobalTotal != 0 || stats.LocalUnassigned != 0 || stats.UnassignedAhead {
+			t.Fatalf("unrelated unassigned peers leaked into stats: %+v", stats)
+		}
+	})
+
+	t.Run("older assigned peer is not an unassigned blocker", func(t *testing.T) {
+		self := testTypedVolAt("vol-self", "uid-self", "node-a", p, newer)
+		peer := testUnstructuredVolAt(testVolSpec{"vol-peer", "uid-peer", "node-a", "vg-big", "Ready"}, p, older)
+		stats := buildPeerStats([]*unstructured.Unstructured{peer}, self)
+		if stats.LocalUnassigned != 0 || stats.UnassignedAhead {
+			t.Fatalf("assigned peer must not be treated as unassigned: %+v", stats)
 		}
 	})
 }
@@ -735,6 +917,106 @@ func TestGroupLockTable(t *testing.T) {
 	}
 }
 
+func TestEvaluatePlacement(t *testing.T) {
+	vgs := []apis.VolumeGroup{
+		testVG("vg-small", "10Gi"),
+		testVG("vg-big", "100Gi"),
+	}
+	boom := errors.New("index failure")
+
+	t.Run("required policy fails closed on occupancy error", func(t *testing.T) {
+		p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAffinityRequired)
+		warned := 0
+		res, err := evaluatePlacement(vgs, p, placementOccupancy{err: boom}, func() { warned++ })
+		if !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want %v", err, boom)
+		}
+		if warned != 0 {
+			t.Fatalf("warn called %d times, want 0 for a required policy", warned)
+		}
+		if res.Retry || res.Vgs != nil {
+			t.Fatalf("required failure must not produce a result: %+v", res)
+		}
+	})
+
+	t.Run("preferred policy degrades and warns on occupancy error", func(t *testing.T) {
+		p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAntiAffinityPreferred)
+		warned := 0
+		res, err := evaluatePlacement(vgs, p, placementOccupancy{err: boom}, func() { warned++ })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if warned != 1 {
+			t.Fatalf("warn called %d times, want 1", warned)
+		}
+		if res.Retry {
+			t.Fatalf("degraded preferred policy must not retry")
+		}
+		// Zero-value occupancy means "first volume": most free first.
+		if got := vgNames(res.Vgs); !slices.Equal(got, []string{"vg-big", "vg-small"}) {
+			t.Fatalf("Vgs = %v, want [vg-big vg-small]", got)
+		}
+	})
+
+	t.Run("normal path applies the policy", func(t *testing.T) {
+		p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAntiAffinityRequired)
+		warned := 0
+		res, err := evaluatePlacement(vgs, p, placementOccupancy{
+			stats: peerStats{
+				LocalByVg:      map[string]int{"vg-small": 1},
+				GlobalTotal:    1,
+				GlobalAssigned: 1,
+			},
+		}, func() { warned++ })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if warned != 0 {
+			t.Fatalf("warn called %d times on the normal path, want 0", warned)
+		}
+		if got := vgNames(res.Vgs); !slices.Equal(got, []string{"vg-big"}) {
+			t.Fatalf("Vgs = %v, want [vg-big]", got)
+		}
+	})
+}
+
+func TestEmptyVgStatusError(t *testing.T) {
+	p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAntiAffinityRequired)
+
+	t.Run("placement exhaustion maps to ResourceExhausted", func(t *testing.T) {
+		statusErr := emptyVgStatusError(p, fmt.Errorf("wrapped: %w", errNoPlacementCandidate), "node-a")
+		if statusErr == nil {
+			t.Fatal("expected a status error")
+		}
+		if statusErr.Code != apis.ResourceExhausted {
+			t.Fatalf("Code = %q, want %q", statusErr.Code, apis.ResourceExhausted)
+		}
+		for _, want := range []string{p.Policy, p.Group, "node-a", "no volume group satisfies placement policy"} {
+			if !strings.Contains(statusErr.Message, want) {
+				t.Fatalf("Message %q does not contain %q", statusErr.Message, want)
+			}
+		}
+	})
+
+	t.Run("base-filter-empty keeps the legacy path", func(t *testing.T) {
+		if got := emptyVgStatusError(p, nil, "node-a"); got != nil {
+			t.Fatalf("empty base result must not be blamed on placement: %+v", got)
+		}
+	})
+
+	t.Run("no placement never yields a placement error", func(t *testing.T) {
+		if got := emptyVgStatusError(nil, errNoPlacementCandidate, "node-a"); got != nil {
+			t.Fatalf("unplaced volume got a placement error: %+v", got)
+		}
+	})
+
+	t.Run("unrelated error is not a placement exhaustion", func(t *testing.T) {
+		if got := emptyVgStatusError(p, errors.New("other failure"), "node-a"); got != nil {
+			t.Fatalf("unrelated error got a placement status: %+v", got)
+		}
+	})
+}
+
 func TestReadOccupancy(t *testing.T) {
 	p := testPlacement(testGroup, testClaimNamespace, apis.PlacementAffinityRequired)
 	self := testTypedVol("vol-new", "uid-new", "node-a", "", p)
@@ -784,6 +1066,31 @@ func TestReadOccupancy(t *testing.T) {
 		// The observed reservation is cleared, the unseen one remains.
 		if got := mem.Reservations(testClaimNamespace, testGroup); !reflect.DeepEqual(got, map[string]int{"vg-a": 1}) {
 			t.Errorf("Reservations after read = %v, want only the unseen reservation", got)
+		}
+	})
+
+	t.Run("reservation owned by another node is not a local peer", func(t *testing.T) {
+		mem, _ := newTestPlacementMemory()
+		// The volume was provisioned on node-b, so its reservation must not
+		// appear as a local peer when placing a volume on node-a. This is the
+		// reschedule case: a phantom local peer would otherwise block
+		// anti-affinity for the whole reservation TTL.
+		mem.Reserve(testTypedVol("peer-remote", "uid-remote", "node-b", "", p), "vg-b")
+
+		stats, deleted, err := readOccupancy(self, func(string, string) ([]*unstructured.Unstructured, error) {
+			return nil, nil
+		}, mem)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(stats.LocalByVg) != 0 {
+			t.Errorf("LocalByVg = %v, want empty for a remote reservation", stats.LocalByVg)
+		}
+		if stats.GlobalTotal != 1 || stats.GlobalAssigned != 1 {
+			t.Errorf("GlobalTotal/GlobalAssigned = %d/%d, want 1/1", stats.GlobalTotal, stats.GlobalAssigned)
+		}
+		if len(deleted) != 0 {
+			t.Errorf("deletedByVg = %v, want empty", deleted)
 		}
 	})
 

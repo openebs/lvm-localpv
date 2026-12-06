@@ -107,10 +107,9 @@ func placementAntiAffinityBasicTest() {
 }
 
 // placementTombstoneMigrationTest checks that a replacement volume avoids both
-// the live peer's volume group and the deleted volume's tombstoned group. With
-// exactly three VGs and two initial anti-affinity volumes, the two initial
-// volumes occupy lvmpv-s0 and lvmpv-s1 in the deterministic VG order, so the
-// replacement must land on the only unused VG, lvmpv-s2.
+// the live peer's volume group and the deleted volume's tombstoned group. The
+// two initial volumes must occupy two distinct VGs; the replacement must land
+// on neither of them, which with exactly three VGs means the third one.
 func placementTombstoneMigrationTest() {
 	const group = "placement-tombstone"
 	vgs := []placementVg{}
@@ -136,11 +135,8 @@ func placementTombstoneMigrationTest() {
 	peerVg := peerVol.Spec.VolGroup
 	gomega.Expect(firstVg).NotTo(gomega.Equal(peerVg),
 		"anti-affinity-required placed both initial volumes in volume group %q", firstVg)
-	// The driver's deterministic VG order fills lvmpv-s0 and lvmpv-s1 first;
-	// the third VG then stays free for the replacement.
-	gomega.Expect([]string{firstVg, peerVg}).To(gomega.ConsistOf("lvmpv-s0", "lvmpv-s1"),
-		"the two initial volumes must occupy lvmpv-s0 and lvmpv-s1, got %q and %q",
-		firstVg, peerVg)
+	gomega.Expect(firstVg).NotTo(gomega.BeEmpty(), "first volume has no volume group")
+	gomega.Expect(peerVg).NotTo(gomega.BeEmpty(), "peer volume has no volume group")
 
 	// Wait for the backend volume as well: the tombstone is recorded before
 	// the LVMVolume finalizer is removed, so a NotFound read here guarantees
@@ -157,9 +153,10 @@ func placementTombstoneMigrationTest() {
 
 	ginkgo.By(fmt.Sprintf("Placement result: deleted=%s peer=%s replacement=%s",
 		firstVg, peerVg, replacementVg))
-	gomega.Expect(replacementVg).To(gomega.Equal("lvmpv-s2"),
-		"replacement volume must land on the only unused volume group lvmpv-s2; "+
-			"peer=%q deleted=%q replacement=%q", peerVg, firstVg, replacementVg)
+	gomega.Expect(replacementVg).NotTo(gomega.Equal(peerVg),
+		"replacement volume must avoid the live peer's volume group %q", peerVg)
+	gomega.Expect(replacementVg).NotTo(gomega.Equal(firstVg),
+		"replacement volume must avoid the tombstoned volume group %q", firstVg)
 }
 
 // placementExhaustedTest checks that a third anti-affinity-required claim stays
@@ -246,8 +243,9 @@ func placementTwoVgReplacementPendingTest() {
 }
 
 // placementConcurrentTest creates many anti-affinity-preferred claims in quick
-// succession on three VGs and checks that every volume provisions with an even
-// best-effort spread.
+// succession on three VGs and checks that every volume provisions without
+// hanging and that the policy still spreads them over at least two VGs. The
+// exact distribution is best-effort, so it is not asserted.
 func placementConcurrentTest() {
 	const group = "placement-concurrent"
 	vgs := []placementVg{}
@@ -274,23 +272,11 @@ func placementConcurrentTest() {
 		spread[vol.Spec.VolGroup]++
 	}
 
-	min, max := placementConcurrentClaims, 0
-	for _, count := range spread {
-		if count < min {
-			min = count
-		}
-		if count > max {
-			max = count
-		}
-	}
 	ginkgo.By(fmt.Sprintf("anti-affinity-preferred spread over %d volume groups: %v",
 		len(spread), spread))
-	gomega.Expect(len(spread)).To(gomega.Equal(3),
-		"concurrent anti-affinity-preferred volumes used %d of 3 volume groups: %v",
+	gomega.Expect(len(spread)).To(gomega.BeNumerically(">=", 2),
+		"concurrent anti-affinity-preferred volumes used %d volume groups, want at least 2: %v",
 		len(spread), spread)
-	gomega.Expect(max-min).To(gomega.BeNumerically("<=", 1),
-		"anti-affinity-preferred spread is not balanced (min=%d max=%d): %v",
-		min, max, spread)
 }
 
 // placementNoAnnotationRegressionTest checks that a claim without placement

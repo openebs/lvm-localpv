@@ -17,6 +17,7 @@ limitations under the License.
 package volume
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +38,18 @@ import (
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
 	"github.com/openebs/lvm-localpv/pkg/lvm"
+)
+
+var (
+	// errNoPlacementCandidate reports that the base filters (regex, thin
+	// pool, capacity) produced candidates but the placement policy found no
+	// eligible volume group. syncVol maps this to ResourceExhausted; an
+	// empty base-filter list keeps the legacy "no vg available" behavior.
+	errNoPlacementCandidate = errors.New("no candidate volume group satisfies the placement policy")
+
+	// placementDegradeWarned makes the preferred-policy degradation warning
+	// a once-per-process event instead of logging on every sync attempt.
+	placementDegradeWarned atomic.Bool
 )
 
 // isDeletionCandidate checks if a lvm volume is a deletion candidate.
@@ -234,24 +248,25 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 	}
 
 	vgs, err := c.getVgPriorityList(vol)
-	if err != nil {
+	// errNoPlacementCandidate is a terminal placement outcome, not a
+	// transient error: fall through so it is reported as ResourceExhausted.
+	if err != nil && !errors.Is(err, errNoPlacementCandidate) {
 		return err
 	}
 
 	if len(vgs) == 0 {
-		if vol.Spec.Placement != nil {
-			// A required placement policy found no eligible volume group.
-			// This is terminal for the volume (ResourceExhausted), not a
-			// generic provisioning error, so the code must not be rewritten
-			// by transformLVMError.
-			vol.Status.Error = &apis.VolumeError{
-				Code: apis.ResourceExhausted,
-				Message: fmt.Sprintf("no volume group satisfies placement policy %q for group %q on node %s",
-					vol.Spec.Placement.Policy, vol.Spec.Placement.Group, lvm.NodeID),
-			}
+		if statusErr := emptyVgStatusError(vol.Spec.Placement, err, lvm.NodeID); statusErr != nil {
+			// A required placement policy found no eligible volume group
+			// even though base candidates existed. This is terminal for
+			// the volume (ResourceExhausted), not a generic provisioning
+			// error, so the code must not be rewritten by
+			// transformLVMError.
+			vol.Status.Error = statusErr
 			klog.Errorf("lvm volume %v - %s", vol.Name, vol.Status.Error.Message)
 			return lvm.UpdateVolInfo(vol, lvm.LVMStatusFailed)
 		}
+		// The base filters (regex, thin pool, capacity) left nothing, with
+		// or without placement: keep the legacy behavior and message.
 		err = fmt.Errorf("no vg available to serve volume request having regex=%q & capacity=%q",
 			vol.Spec.VgPattern, vol.Spec.Capacity)
 		klog.Errorf("lvm volume %v - %v", vol.Name, err)
@@ -333,6 +348,13 @@ func (c *VolController) getVgPriorityList(vol *apis.LVMVolume) ([]apis.VolumeGro
 		return filteredVgs, nil
 	}
 
+	// Placement cannot add candidates: when the base filters leave nothing,
+	// report the legacy empty result so syncVol keeps its "no vg available"
+	// message instead of blaming the placement policy.
+	if len(filteredVgs) == 0 {
+		return nil, nil
+	}
+
 	queryFn := func(ns, group string) ([]*unstructured.Unstructured, error) {
 		objs, err := c.volIndexer.ByIndex(PlacementGroupIndex, ns+"/"+group)
 		if err != nil {
@@ -350,21 +372,18 @@ func (c *VolController) getVgPriorityList(vol *apis.LVMVolume) ([]apis.VolumeGro
 	}
 
 	stats, deleted, err := readOccupancy(vol, queryFn, c.placementMem)
-	if err != nil {
-		// Fail closed for required policies: an incomplete peer set must
-		// not be guessed around. Returning the error requeues the volume
-		// instead of marking it Failed. Preferred policies degrade to the
-		// zero-value stats and let the policy engine rank normally.
-		if isRequiredPlacementPolicy(vol.Spec.Placement.Policy) {
-			return nil, fmt.Errorf("failed to read placement occupancy for group %q: %w", vol.Spec.Placement.Group, err)
+	warn := func() {
+		if placementDegradeWarned.Swap(true) {
+			return
 		}
 		klog.Warningf("placement occupancy unavailable for group %q on node %s, using empty stats: %v",
 			vol.Spec.Placement.Group, lvm.NodeID, err)
-		stats = peerStats{}
-		deleted = nil
 	}
-
-	result, err := applyPlacementPolicy(filteredVgs, vol.Spec.Placement, stats, deleted)
+	result, err := evaluatePlacement(filteredVgs, vol.Spec.Placement, placementOccupancy{
+		stats:       stats,
+		deletedByVg: deleted,
+		err:         err,
+	}, warn)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +392,61 @@ func (c *VolController) getVgPriorityList(vol *apis.LVMVolume) ([]apis.VolumeGro
 		// failing the volume: the next sync can make a safe decision.
 		return nil, fmt.Errorf("placement peers not yet assigned, retrying: group %q", vol.Spec.Placement.Group)
 	}
+	if len(result.Vgs) == 0 {
+		// Base candidates existed but the policy filtered all of them out.
+		// This is a genuine placement exhaustion, not a base-filter miss.
+		return nil, fmt.Errorf("%w: policy %q for group %q on node %s",
+			errNoPlacementCandidate, vol.Spec.Placement.Policy, vol.Spec.Placement.Group, lvm.NodeID)
+	}
 	return result.Vgs, nil
+}
+
+// placementOccupancy bundles the peer snapshot with the error (if any) from
+// reading it, keeping evaluatePlacement within the project's argument limit.
+type placementOccupancy struct {
+	stats       peerStats
+	deletedByVg map[string]int
+	err         error
+}
+
+// evaluatePlacement applies the placement policy to the candidates using the
+// occupancy snapshot. It encodes the fail-closed rule: when the peer set could
+// not be read, required policies return the error so syncVol requeues, while
+// preferred policies degrade to zero-value occupancy (warning once) and rank
+// normally. A nil occupancyErr is the normal path.
+func evaluatePlacement(
+	vgs []apis.VolumeGroup,
+	p *apis.PlacementInfo,
+	occ placementOccupancy,
+	warn func(),
+) (placementResult, error) {
+	if occ.err != nil {
+		if p != nil && isRequiredPlacementPolicy(p.Policy) {
+			return placementResult{}, fmt.Errorf("failed to read placement occupancy for group %q: %w",
+				p.Group, occ.err)
+		}
+		if warn != nil {
+			warn()
+		}
+		occ.stats = peerStats{}
+		occ.deletedByVg = nil
+	}
+	return applyPlacementPolicy(vgs, p, occ.stats, occ.deletedByVg)
+}
+
+// emptyVgStatusError decides how an empty VG list must be reported. It returns
+// the ResourceExhausted status error only when the placement engine filtered
+// out existing base candidates; a nil error (base filters left nothing) keeps
+// the legacy "no vg available" path.
+func emptyVgStatusError(p *apis.PlacementInfo, err error, node string) *apis.VolumeError {
+	if p == nil || !errors.Is(err, errNoPlacementCandidate) {
+		return nil
+	}
+	return &apis.VolumeError{
+		Code: apis.ResourceExhausted,
+		Message: fmt.Sprintf("no volume group satisfies placement policy %q for group %q on node %s",
+			p.Policy, p.Group, node),
+	}
 }
 
 // isRequiredPlacementPolicy reports whether policy must fail closed when the

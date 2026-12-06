@@ -78,9 +78,20 @@ type peerStats struct {
 	// group yet. Creating a new volume while one of these exists would be a
 	// guess, so the caller is asked to retry.
 	LocalUnassigned int
+	// UnassignedAhead is true when at least one same-node same-group peer
+	// with an empty VolGroup sorts before the volume being placed by
+	// (creationTimestamp, UID). It elects a deterministic oldest-first
+	// leader: only peers ahead of self make self wait, so two volumes
+	// created together cannot wait for each other forever.
+	UnassignedAhead bool
 	// GlobalTotal counts every peer in the group on any node, with or
 	// without a volume group. It decides "first volume in the group".
 	GlobalTotal int
+	// GlobalAssigned counts every peer in the group on any node that
+	// already picked a volume group. It distinguishes "nobody has a VG
+	// yet" (the elected leader anchors the group) from "peers exist on
+	// other nodes" (affinity-required must fail and reschedule).
+	GlobalAssigned int
 }
 
 // placementResult is the outcome of applying a placement policy.
@@ -163,6 +174,9 @@ func buildPeerStats(vols []*unstructured.Unstructured, self *apis.LVMVolume) pee
 		vg, _, _ := unstructured.NestedString(u.Object, "spec", "volGroup")
 
 		stats.GlobalTotal++
+		if vg != "" {
+			stats.GlobalAssigned++
+		}
 		if node != localNode {
 			continue
 		}
@@ -170,10 +184,34 @@ func buildPeerStats(vols []*unstructured.Unstructured, self *apis.LVMVolume) pee
 			stats.LocalByVg[vg]++
 		} else {
 			stats.LocalUnassigned++
+			if peerSortsBefore(u.GetCreationTimestamp().Time, string(u.GetUID()),
+				self.CreationTimestamp.Time, string(self.UID)) {
+				stats.UnassignedAhead = true
+			}
 		}
 	}
 
 	return stats
+}
+
+// peerSortsBefore orders placement members by creation timestamp, with UID as
+// the tie-break. It is the deterministic election order for unassigned peers:
+// exactly one of two distinct members (different UIDs) can sort before the
+// other, even when both timestamps are equal or zero.
+func peerSortsBefore(peerCreated time.Time, peerUID string, selfCreated time.Time, selfUID string) bool {
+	if !peerCreated.Equal(selfCreated) {
+		return peerCreated.Before(selfCreated)
+	}
+	return peerUID < selfUID
+}
+
+// totalDeleted sums the tombstone counts of every volume group.
+func totalDeleted(deletedByVg map[string]int) int {
+	total := 0
+	for _, count := range deletedByVg {
+		total += count
+	}
+	return total
 }
 
 // scoredVg is an internal candidate plus its policy score. Sorting only ever
@@ -223,11 +261,28 @@ func applyPlacementPolicy(vgs []apis.VolumeGroup, p *apis.PlacementInfo, stats p
 	}
 
 	// A same-node peer that has not chosen a volume group yet makes any
-	// decision a guess. The caller requeues instead of creating on an
-	// arbitrary VG. LocalUnassigned implies GlobalTotal > 0 in real stats, so
-	// this is equivalent to checking it after the first-volume shortcuts.
+	// decision a guess, so the caller requeues instead of creating on an
+	// arbitrary VG. To avoid a symmetric livelock (two peers each waiting for
+	// the other) only the peers that sort after the elected leader wait: the
+	// oldest member by (creationTimestamp, UID) is allowed to proceed and
+	// anchor the group.
 	if stats.LocalUnassigned > 0 {
-		return placementResult{Retry: true}, nil
+		if stats.UnassignedAhead {
+			return placementResult{Retry: true}, nil
+		}
+		// This volume is the leader. If no peer has picked a VG yet there
+		// is nothing to be affine or anti-affine to, so the leader behaves
+		// exactly like a first volume and establishes the VG the waiters
+		// will follow. The anti-affinity policies only short-circuit when
+		// there is no tombstone to respect; otherwise they fall through to
+		// the switch and keep excluding deleted VGs.
+		if stats.GlobalAssigned == 0 {
+			if p.Policy == apis.PlacementAffinityRequired ||
+				p.Policy == apis.PlacementAffinityPreferred ||
+				totalDeleted(deletedByVg) == 0 {
+				return firstVolumeResult(vgs), nil
+			}
+		}
 	}
 
 	switch p.Policy {
@@ -267,13 +322,9 @@ func applyPlacementPolicy(vgs []apis.VolumeGroup, p *apis.PlacementInfo, stats p
 		return placementResult{Vgs: sortCandidates(items)}, nil
 
 	case apis.PlacementAntiAffinityRequired:
-		totalDeleted := 0
-		for _, count := range deletedByVg {
-			totalDeleted += count
-		}
 		// No live and no deleted peer: first volume. Tombstones are part of
 		// the occupancy here, unlike the affinity policies.
-		if stats.GlobalTotal == 0 && totalDeleted == 0 {
+		if stats.GlobalTotal == 0 && totalDeleted(deletedByVg) == 0 {
 			return firstVolumeResult(vgs), nil
 		}
 		items := make([]scoredVg, 0, len(vgs))
@@ -285,11 +336,7 @@ func applyPlacementPolicy(vgs []apis.VolumeGroup, p *apis.PlacementInfo, stats p
 		return placementResult{Vgs: sortCandidates(items)}, nil
 
 	case apis.PlacementAntiAffinityPreferred:
-		totalDeleted := 0
-		for _, count := range deletedByVg {
-			totalDeleted += count
-		}
-		if stats.GlobalTotal == 0 && totalDeleted == 0 {
+		if stats.GlobalTotal == 0 && totalDeleted(deletedByVg) == 0 {
 			return firstVolumeResult(vgs), nil
 		}
 		items := make([]scoredVg, 0, len(vgs))
@@ -311,6 +358,7 @@ type placementEntry struct {
 	uid     string
 	group   string // "<claimNamespace>/<group>"
 	vg      string
+	node    string // owner node of the volume when it was recorded
 	deleted bool
 
 	reservedAt time.Time
@@ -452,6 +500,7 @@ func (m *placementMemory) Reserve(vol *apis.LVMVolume, vg string) bool {
 			return true
 		}
 		existing.vg = vg
+		existing.node = vol.Spec.OwnerNodeID
 		existing.reservedAt = m.now()
 		return true
 	}
@@ -464,6 +513,7 @@ func (m *placementMemory) Reserve(vol *apis.LVMVolume, vg string) bool {
 		uid:        id,
 		group:      key,
 		vg:         vg,
+		node:       vol.Spec.OwnerNodeID,
 		reservedAt: m.now(),
 	})
 	return true
@@ -495,6 +545,7 @@ func (m *placementMemory) RecordDeletion(vol *apis.LVMVolume) bool {
 		// caller no longer carries it.
 		existing.deleted = true
 		existing.deletedAt = now
+		existing.node = vol.Spec.OwnerNodeID
 		if vol.Spec.VolGroup != "" {
 			existing.vg = vol.Spec.VolGroup
 		}
@@ -509,6 +560,7 @@ func (m *placementMemory) RecordDeletion(vol *apis.LVMVolume) bool {
 		uid:       id,
 		group:     key,
 		vg:        vol.Spec.VolGroup,
+		node:      vol.Spec.OwnerNodeID,
 		deleted:   true,
 		deletedAt: now,
 	})
@@ -541,45 +593,47 @@ func (m *placementMemory) tombstoneExpired(entry *placementEntry, now time.Time)
 	return entry.deleted && !now.Before(entry.deletedAt.Add(placementTombstoneRetention))
 }
 
-// reservationEntries returns UID -> VG for live, unexpired reservations.
-func (m *placementMemory) reservationEntries(ns, group string) map[string]string {
+// reservationEntries returns the live, unexpired reservations of a group
+// keyed by UID. Each entry carries the owner node recorded at reservation
+// time so a reschedule cannot leave a phantom local peer behind for the TTL.
+func (m *placementMemory) reservationEntries(ns, group string) map[string]*placementEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := m.now()
-	out := map[string]string{}
+	out := map[string]*placementEntry{}
 	for uid, entry := range m.groups[ns+"/"+group] {
 		if entry.deleted || entry.vg == "" || m.reservationExpired(entry, now) {
 			continue
 		}
-		out[uid] = entry.vg
+		out[uid] = entry
 	}
 	return out
 }
 
-// deletedEntries returns UID -> VG for unexpired tombstones.
-func (m *placementMemory) deletedEntries(ns, group string) map[string]string {
+// deletedEntries returns the unexpired tombstones of a group keyed by UID.
+func (m *placementMemory) deletedEntries(ns, group string) map[string]*placementEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	now := m.now()
-	out := map[string]string{}
+	out := map[string]*placementEntry{}
 	for uid, entry := range m.groups[ns+"/"+group] {
 		if !entry.deleted || entry.vg == "" || m.tombstoneExpired(entry, now) {
 			continue
 		}
-		out[uid] = entry.vg
+		out[uid] = entry
 	}
 	return out
 }
 
-func countsByVG(entries map[string]string) map[string]int {
+func countsByVG(entries map[string]*placementEntry) map[string]int {
 	out := map[string]int{}
-	for _, vg := range entries {
-		if vg == "" {
+	for _, entry := range entries {
+		if entry.vg == "" {
 			continue
 		}
-		out[vg]++
+		out[entry.vg]++
 	}
 	return out
 }
@@ -641,8 +695,10 @@ func (m *placementMemory) runJanitor(stopCh <-chan struct{}) {
 // live informer.
 //
 // Live peers come from the index. Reservations are merged into LocalByVg
-// (and GlobalTotal) after deduplicating by UID against the live set, then
-// cleared because the informer has now observed them. Tombstones are
+// (only when the reservation's recorded owner node matches the volume being
+// placed, so a reschedule cannot leave a phantom local peer) and into
+// GlobalTotal/GlobalAssigned after deduplicating by UID against the live set,
+// then cleared because the informer has now observed them. Tombstones are
 // returned separately so only the anti-affinity policies use them.
 //
 // On query error a zero peerStats and a nil tombstone map are returned with
@@ -679,21 +735,26 @@ func readOccupancy(vol *apis.LVMVolume, query func(ns, group string) ([]*unstruc
 			mem.ClearReservation(uid)
 		}
 
-		for uid, vg := range mem.reservationEntries(p.Namespace, p.Group) {
+		for uid, entry := range mem.reservationEntries(p.Namespace, p.Group) {
 			if _, live := liveUIDs[uid]; live {
 				continue
 			}
-			stats.LocalByVg[vg]++
-			// A reservation is a peer that exists even though this node
-			// agent has not observed it yet.
+			// The reservation is a real imminent peer cluster-wide, but it
+			// only occupies a local VG when it belongs to this node. A
+			// volume rescheduled elsewhere must not appear as a phantom
+			// local peer until its reservation expires.
 			stats.GlobalTotal++
+			stats.GlobalAssigned++
+			if entry.node == vol.Spec.OwnerNodeID {
+				stats.LocalByVg[entry.vg]++
+			}
 		}
 
-		for uid, vg := range mem.deletedEntries(p.Namespace, p.Group) {
+		for uid, entry := range mem.deletedEntries(p.Namespace, p.Group) {
 			if _, live := liveUIDs[uid]; live {
 				continue
 			}
-			deletedByVg[vg]++
+			deletedByVg[entry.vg]++
 		}
 	}
 

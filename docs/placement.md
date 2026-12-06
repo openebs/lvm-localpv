@@ -1,6 +1,6 @@
 # Volume Placement
 
-The LVM LocalPV driver normally spreads volumes over the available volume groups (VGs)
+The LVM LocalPV driver normally packs volumes onto the available volume groups (VGs)
 by filling the least-free VG first. That behavior is unchanged for PVCs that do not use
 placement. Volume placement lets you override the VG choice per PVC: several PVCs can
 form a **placement group** and ask the driver to keep their volumes together on the
@@ -99,7 +99,9 @@ driver keeps the least-free order described above; once placement is active, fir
 volumes and ties between equally scored VGs prefer the VG with the most free space.
 
 One exception applies to the anti-affinity policies: a group whose volumes have all
-been deleted still has tombstones for 24 hours, and those VGs stay excluded. See
+been deleted still has tombstones for 24 hours. `anti-affinity-required` keeps those
+VGs excluded, while `anti-affinity-preferred` only deprioritizes them (it scores them
+last but can still use them when no better VG exists). See
 [Limitations](#limitations).
 
 `affinity-required` is stricter once the group has members. If the group has peers only
