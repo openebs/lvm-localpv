@@ -1,9 +1,10 @@
 # Volume Placement
 
 The LVM LocalPV driver normally spreads volumes over the available volume groups (VGs)
-by filling the least-free VG first. Volume placement lets you override that choice per
-PVC: several PVCs can form a **placement group** and ask the driver to keep their
-volumes together on the same VG, or to spread them over different VGs.
+by filling the least-free VG first. That behavior is unchanged for PVCs that do not use
+placement. Volume placement lets you override the VG choice per PVC: several PVCs can
+form a **placement group** and ask the driver to keep their volumes together on the
+same VG, or to spread them over different VGs.
 
 Placement is declared with two PVC annotations instead of a StorageClass parameter
 because the strategy differs from one PVC to the next. A single application may want
@@ -53,7 +54,8 @@ To enable placement on a PVC, both annotations must be present:
 | `openebs.io/placement-group` | Yes | Group name. DNS-1123 label: lowercase letters, digits and `-`, must start and end with a letter or digit, at most 63 characters (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`). |
 | `openebs.io/placement-policy` | Yes | One of `affinity-required`, `affinity-preferred`, `anti-affinity-required`, `anti-affinity-preferred`. Case-sensitive. |
 
-A PVC with neither annotation is provisioned with the legacy least-free order. A PVC
+A PVC with neither annotation keeps the existing least-free order; the placement
+ordering described below applies only to PVCs that set both annotations. A PVC
 with only one of the two annotations, or with an empty or invalid value, is rejected
 with `InvalidArgument` and stays Pending until the PVC is fixed.
 
@@ -91,6 +93,10 @@ The first volume of a group has no peer to be affine or anti-affine to. All four
 policies therefore place it on any eligible VG, ordered by most free space. This
 degradation applies **only** when the group has no members anywhere: no volume on any
 node, and no peer waiting to be assigned a VG.
+
+This ordering is specific to the placement path. With no placement annotations the
+driver keeps the least-free order described above; once placement is active, first
+volumes and ties between equally scored VGs prefer the VG with the most free space.
 
 One exception applies to the anti-affinity policies: a group whose volumes have all
 been deleted still has tombstones for 24 hours, and those VGs stay excluded. See
@@ -210,9 +216,13 @@ spec:
             storage: 100Gi
 ```
 
-With three replicas and `anti-affinity-required`, the three volumes land on three
-different VGs. If the cluster has only two eligible VGs, the third claim stays Pending
-until another VG is added. That is the intended behavior, not a bug.
+With three replicas and `anti-affinity-required`, volumes created on the same node
+land on different VGs. Anti-affinity is enforced per node: VG names are node-local, so
+a replica on another node does not contend for the same VG. If the scheduler places all
+three replicas on one node that has only two eligible VGs, the third claim stays
+Pending until another VG is added or the replica is scheduled to another node; on a
+multi-node cluster, replicas may land on different nodes and use the same VG name.
+That is the intended behavior, not a bug.
 
 ## Verification
 
@@ -251,7 +261,7 @@ no volume group satisfies placement policy "anti-affinity-required" for group "r
 | Using an uppercase or underscore group name, or a name longer than 63 characters. | `InvalidArgument`; the PVC stays Pending. |
 | Creating a separate StorageClass per policy. | Unnecessary. One StorageClass serves all four policies. |
 | Expecting disk isolation while running several disks in one VG. | Not guaranteed. Use one disk per VG. |
-| Requesting more replicas than there are eligible VGs with `anti-affinity-required`. | The extra PVCs stay Pending. Add VGs or use `anti-affinity-preferred`. |
+| Requesting more replicas than there are eligible VGs on the same node with `anti-affinity-required`. | Anti-affinity is enforced per node, so the extra PVCs stay Pending only while their replicas land on that node; add VGs, use `anti-affinity-preferred`, or let the scheduler spread the replicas across nodes. |
 | Editing the annotations on an existing PVC to change placement. | No effect. The declaration is frozen at provisioning; delete and re-create the PVC. |
 | Running a custom provisioner without `--extra-create-metadata`. | The annotations are ignored and a warning is logged. |
 
@@ -304,11 +314,11 @@ the policy. Upgrade in this order:
    version.
 3. Only then start using the placement annotations.
 
-Do not use placement on a cluster with mixed versions. Older node agents ignore
-`spec.placement`, and older controllers may erase it when they update the whole
-`LVMVolume` object. A downgrade stops enforcement of the policy for new volumes.
-Existing volumes keep the placement recorded in their `LVMVolume` resource, but it is
-no longer honored.
+Do not use placement on a cluster with mixed versions. Older components, both node
+agents and controllers, may ignore placement and can erase `spec.placement` when they
+update the whole `LVMVolume` object. A downgrade stops enforcement of the policy for
+new volumes. Existing volumes keep the placement recorded in their `LVMVolume`
+resource, but it is no longer honored.
 
 ## Security model
 
