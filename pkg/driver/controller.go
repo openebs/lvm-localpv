@@ -375,6 +375,7 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 	var owner string             // owner node where volume is to be created
 	var lvmSnapshotCrName string // snapshot name if volume is to be created from snapshot
 	var volGroup string          // volume group where volume is to be created
+	var srcVol *lvmapi.LVMVolume // source volume when restoring from a snapshot
 	thinPoolName := params.ThinPoolName
 	// if volume is to be created from snapshot, verify request with snapshot values
 	if req.GetVolumeContentSource() != nil && req.GetVolumeContentSource().GetSnapshot() != nil {
@@ -396,7 +397,7 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 
 		// the restored volume lives in the thin pool of the snapshot, which is
 		// the thin pool of the source volume.
-		srcVol, err := lvm.GetLVMVolume(parts[0])
+		srcVol, err = lvm.GetLVMVolume(parts[0])
 		if err != nil {
 			return nil, status.Errorf(codes.NotFound,
 				"source volume %s of snapshot %s not found: %s", parts[0], parts[1], err.Error())
@@ -464,9 +465,17 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 	}
 
 	if lvmSnapshotCrName != "" {
+		// The restored volume inherits the source volume's placement, re-homed
+		// into the target PVC namespace. The volume group intentionally stays
+		// the snapshot's (see Design Deviation 2).
+		effectivePlacement, err := restorePlacement(srcVol, placement, params.PVCNamespace)
+		if err != nil {
+			return nil, err
+		}
 		volObj, err = volbuilder.BuildFrom(volObj).
 			WithSource(lvmSnapshotCrName).
-			WithVolGroup(volGroup).Build()
+			WithVolGroup(volGroup).
+			WithPlacement(effectivePlacement).Build()
 		if err != nil {
 			return nil, status.Errorf(codes.Internal,
 				"failed to update lvm volume object with source and volgroup for %s: {%s}",

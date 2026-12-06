@@ -148,6 +148,55 @@ func resolveVolumePlacement(
 	}, nil
 }
 
+// restorePlacement computes the placement of a volume restored from a
+// snapshot. A restored volume always inherits the placement of its source
+// volume, because both volumes share the same backing data and must stay
+// co-located. The returned placement is always annotated with the namespace of
+// the target PVC so that a restore into a different namespace never joins the
+// source namespace's placement group. The result is always a copy: neither
+// input PlacementInfo is aliased or mutated.
+//
+// When the target PVC declares placement as well, the declaration must agree
+// with the source on both group and policy; an explicit conflict is rejected
+// with codes.InvalidArgument instead of being silently overridden.
+func restorePlacement(src *lvmapi.LVMVolume, pvcPlacement *lvmapi.PlacementInfo, targetNamespace string) (*lvmapi.PlacementInfo, error) {
+	var srcPlacement *lvmapi.PlacementInfo
+	if src != nil {
+		srcPlacement = src.Spec.Placement
+	}
+
+	// No source placement: whatever the target claim declared (possibly
+	// nothing) is used as-is, but never aliased.
+	if srcPlacement == nil {
+		if pvcPlacement == nil {
+			return nil, nil
+		}
+		return pvcPlacement.DeepCopy(), nil
+	}
+
+	// Target declares no placement: inherit the source's group and policy,
+	// re-homed into the target namespace so cross-namespace restores stay
+	// isolated.
+	if pvcPlacement == nil {
+		inherited := srcPlacement.DeepCopy()
+		inherited.Namespace = targetNamespace
+		return inherited, nil
+	}
+
+	if pvcPlacement.Group != srcPlacement.Group || pvcPlacement.Policy != srcPlacement.Policy {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"cannot restore volume: target PVC placement {group: %q, policy: %q} conflicts with source volume placement {group: %q, policy: %q}; a restored volume must keep the source placement group and policy",
+			pvcPlacement.Group, pvcPlacement.Policy,
+			srcPlacement.Group, srcPlacement.Policy)
+	}
+
+	// Consistent declarations: use the target's placement, defensively pinned
+	// to the target namespace.
+	effective := pvcPlacement.DeepCopy()
+	effective.Namespace = targetNamespace
+	return effective, nil
+}
+
 // placementPolicyAllowed reports whether policy is one of the supported
 // placement policies.
 func placementPolicyAllowed(policy string) bool {

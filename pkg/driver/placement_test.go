@@ -257,3 +257,118 @@ func TestResolveVolumePlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestRestorePlacement(t *testing.T) {
+	const targetNamespace = "team-b"
+
+	newSource := func(placement *lvmapi.PlacementInfo) *lvmapi.LVMVolume {
+		return &lvmapi.LVMVolume{Spec: lvmapi.VolumeInfo{Placement: placement}}
+	}
+
+	t.Run("neither source nor target declares placement", func(t *testing.T) {
+		got, err := restorePlacement(newSource(nil), nil, targetNamespace)
+
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("source declares no placement, target is used unchanged", func(t *testing.T) {
+		pvc := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: targetNamespace,
+		}
+
+		got, err := restorePlacement(newSource(nil), pvc, targetNamespace)
+
+		require.NoError(t, err)
+		assert.Equal(t, pvc, got)
+		assert.NotSame(t, pvc, got, "result must not alias the target placement")
+	})
+
+	t.Run("target declares no placement, source is inherited in the target namespace", func(t *testing.T) {
+		srcPlacement := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: "team-a",
+		}
+
+		got, err := restorePlacement(newSource(srcPlacement), nil, targetNamespace)
+
+		require.NoError(t, err)
+		assert.Equal(t, &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: targetNamespace,
+		}, got)
+		assert.NotSame(t, srcPlacement, got, "result must not alias the source placement")
+		assert.Equal(t, "team-a", srcPlacement.Namespace,
+			"the source placement must not be mutated")
+	})
+
+	t.Run("consistent declarations resolve to the target namespace", func(t *testing.T) {
+		srcPlacement := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: "team-a",
+		}
+		pvc := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: targetNamespace,
+		}
+
+		got, err := restorePlacement(newSource(srcPlacement), pvc, targetNamespace)
+
+		require.NoError(t, err)
+		assert.Equal(t, &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: targetNamespace,
+		}, got)
+		assert.NotSame(t, pvc, got, "result must not alias the target placement")
+		assert.NotSame(t, srcPlacement, got, "result must not alias the source placement")
+	})
+
+	t.Run("conflicting group is rejected", func(t *testing.T) {
+		srcPlacement := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: "team-a",
+		}
+		pvc := &lvmapi.PlacementInfo{
+			Group:     "group-b",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: targetNamespace,
+		}
+
+		got, err := restorePlacement(newSource(srcPlacement), pvc, targetNamespace)
+
+		require.Error(t, err)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), `"group-a"`, "error must name the source declaration")
+		assert.Contains(t, err.Error(), `"group-b"`, "error must name the target declaration")
+	})
+
+	t.Run("conflicting policy is rejected", func(t *testing.T) {
+		srcPlacement := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAffinityRequired,
+			Namespace: "team-a",
+		}
+		pvc := &lvmapi.PlacementInfo{
+			Group:     "group-a",
+			Policy:    lvmapi.PlacementAntiAffinityRequired,
+			Namespace: targetNamespace,
+		}
+
+		got, err := restorePlacement(newSource(srcPlacement), pvc, targetNamespace)
+
+		require.Error(t, err)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), `"affinity-required"`, "error must name the source policy")
+		assert.Contains(t, err.Error(), `"anti-affinity-required"`, "error must name the target policy")
+	})
+}
