@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	klog "k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/manager/signals"
@@ -64,6 +65,10 @@ type controller struct {
 
 	k8sNodeInformer cache.SharedIndexInformer
 	lvmNodeInformer cache.SharedIndexInformer
+
+	// pvcLister serves the PVC cache used to resolve placement annotations
+	// declared by the volume request's claim.
+	pvcLister corev1listers.PersistentVolumeClaimLister
 
 	leakProtection *csipv.LeakProtectionController
 
@@ -227,6 +232,16 @@ func (cs *controller) init() error {
 	pvcInformer := kubeInformerFactory.Core().V1().PersistentVolumeClaims()
 	go pvcInformer.Informer().Run(stopCh)
 
+	// The PVC cache must be populated before the controller can resolve
+	// placement annotations; a cache miss would otherwise surface as a
+	// retryable Unavailable error on the first CreateVolume request.
+	klog.Info("waiting for pvc informer cache to be synced")
+	if !cache.WaitForCacheSync(stopCh, pvcInformer.Informer().HasSynced) {
+		return fmt.Errorf("failed to wait for pvc informer cache to be synced")
+	}
+	cs.pvcLister = pvcInformer.Lister()
+	klog.Info("synced pvc informer cache")
+
 	if lvm.GoogleAnalyticsEnabled == "true" {
 		analytics.RegisterVersionGetter(version.GetVersionDetails)
 		analytics.New().CommonBuild(DefaultCASType).InstallBuilder(true).Send()
@@ -293,9 +308,14 @@ func validateRestoreRequestFromSnapshot(lvmSnapCr *lvmapi.LVMSnapshot,
 	return nil
 }
 
-// CreateLVMVolume create new lvm volume for csi volume request
+// CreateLVMVolume create new lvm volume for csi volume request.
+// resolvePlacement is only invoked when the volume is genuinely created: an
+// existing volume is returned without consulting the PVC, and a rescheduled
+// volume keeps the placement frozen on its previous CR (it is never re-read
+// from the claim).
 func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
-	params *VolumeParams) (*lvmapi.LVMVolume, error) {
+	params *VolumeParams,
+	resolvePlacement func() (*lvmapi.PlacementInfo, error)) (*lvmapi.LVMVolume, error) {
 	volName := strings.ToLower(req.GetName())
 	capacity := strconv.FormatInt(getRoundedCapacity(
 		req.GetCapacityRange().RequiredBytes), 10)
@@ -308,16 +328,26 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 		vol, err = nil, nil
 	}
 
+	var savedPlacement *lvmapi.PlacementInfo
+	rescheduled := false
+
 	if vol != nil {
 		if vol.DeletionTimestamp != nil {
 			if err = lvm.WaitForLVMVolumeDestroy(ctx, volName); err != nil {
 				return nil, err
 			}
+			// The old CR is gone now: this is a genuine create and the
+			// placement is resolved from the PVC again.
+			vol = nil
 		} else {
 			if vol.Spec.Capacity != capacity {
 				return nil, status.Errorf(codes.AlreadyExists,
 					"volume %s already present", volName)
 			}
+			// Capture placement before waitForLVMVolume, which deletes the CR
+			// when the volume has to be rescheduled. The in-memory object
+			// remains valid for reading the frozen placement.
+			savedPlacement = vol.Spec.Placement
 			var reschedule bool
 			vol, reschedule, err = waitForLVMVolume(ctx, vol)
 			// If the lvm volume becomes ready or we can't reschedule failed volume,
@@ -325,8 +355,23 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 			if err == nil || !reschedule {
 				return vol, err
 			}
+			rescheduled = true
 		}
 	}
+
+	var placement *lvmapi.PlacementInfo
+	switch {
+	case rescheduled:
+		// Reschedule keeps the placement of the previous CR verbatim; the PVC
+		// is not re-read (its annotations may have changed or the claim may be
+		// gone). A nil saved placement stays nil.
+		placement = savedPlacement
+	case vol == nil && resolvePlacement != nil:
+		if placement, err = resolvePlacement(); err != nil {
+			return nil, err
+		}
+	}
+
 	var owner string             // owner node where volume is to be created
 	var lvmSnapshotCrName string // snapshot name if volume is to be created from snapshot
 	var volGroup string          // volume group where volume is to be created
@@ -408,6 +453,7 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 		WithShared(params.Shared).
 		WithThinProvision(params.ThinProvision).
 		WithThinPoolName(thinPoolName).
+		WithPlacement(placement).
 		WithQoS(QoSParamsCreateVolume(qos)).
 		Build()
 
@@ -467,7 +513,14 @@ func (cs *controller) CreateVolume(
 		return nil, err
 	}
 	defer finishCreateVolume()
-	vol, err := CreateLVMVolume(ctx, req, params)
+	// The resolver reads the claim's placement annotations. CreateLVMVolume
+	// invokes it only on the genuine-create path, so idempotent retries never
+	// touch the PVC.
+	resolvePlacement := func() (*lvmapi.PlacementInfo, error) {
+		return resolveVolumePlacement(
+			cs.pvcLister.PersistentVolumeClaims(params.PVCNamespace), params)
+	}
+	vol, err := CreateLVMVolume(ctx, req, params, resolvePlacement)
 	if err != nil {
 		return nil, err
 	}
