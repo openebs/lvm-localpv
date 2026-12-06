@@ -35,6 +35,7 @@ var _ = Describe("[lvmpv] TEST VOLUME PROVISIONING", func() {
 		It("Running thin snapshot restore Tests", thinSnapshotRestoreToNewThinVolume)
 		It("Running volume Deletion Tests", volumeDeletionTest)
 		It("Running custom thinpool Tests", customThinPoolTest)
+		It("Running placement policy Tests", placementPolicyTest)
 	})
 })
 
