@@ -84,8 +84,7 @@ func (c *VolController) addVol(obj interface{}) {
 	if lvm.NodeID != Vol.Spec.OwnerNodeID {
 		return
 	}
-	klog.Infof("Got add event for Vol %s", Vol.Name)
-	klog.Infof("lvmvolume object to be enqueued by Add handler: %v", Vol)
+	klog.Infof("Got add event for lvmvolume %s/%s", Vol.Namespace, Vol.Name)
 	c.enqueueVol(Vol)
 }
 
@@ -183,6 +182,10 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 	if c.isDeletionCandidate(vol) {
 		err = lvm.DestroyVolume(vol)
 		if err == nil {
+			// Remember the deleted volume's VG so anti-affinity policies
+			// keep honouring it until the tombstone expires. RecordDeletion
+			// is UID-idempotent, so finalizer retries cannot extend it.
+			c.placementMem.RecordDeletion(vol)
 			err = lvm.RemoveVolFinalizer(vol)
 		}
 		return err
@@ -218,12 +221,37 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 		return lvm.UpdateVolInfo(vol, lvm.LVMStatusFailed)
 	}
 
+	// Placement decisions for the same group must be serialised: selection
+	// reads peer occupancy before the volume is visible through the
+	// informer, so two concurrent creates could otherwise pick the same VG
+	// against an anti-affinity policy. The lock spans selection, the
+	// volGroup update, the reservation and lvm.CreateVolume (holding it
+	// across CreateVolume serialises same-group creation on this agent).
+	// Volumes without placement take no lock and keep the legacy path.
+	if vol.Spec.Placement != nil {
+		unlock := c.placementMem.Lock(vol.Spec.Placement.Namespace + "/" + vol.Spec.Placement.Group)
+		defer unlock()
+	}
+
 	vgs, err := c.getVgPriorityList(vol)
 	if err != nil {
 		return err
 	}
 
 	if len(vgs) == 0 {
+		if vol.Spec.Placement != nil {
+			// A required placement policy found no eligible volume group.
+			// This is terminal for the volume (ResourceExhausted), not a
+			// generic provisioning error, so the code must not be rewritten
+			// by transformLVMError.
+			vol.Status.Error = &apis.VolumeError{
+				Code: apis.ResourceExhausted,
+				Message: fmt.Sprintf("no volume group satisfies placement policy %q for group %q on node %s",
+					vol.Spec.Placement.Policy, vol.Spec.Placement.Group, lvm.NodeID),
+			}
+			klog.Errorf("lvm volume %v - %s", vol.Name, vol.Status.Error.Message)
+			return lvm.UpdateVolInfo(vol, lvm.LVMStatusFailed)
+		}
 		err = fmt.Errorf("no vg available to serve volume request having regex=%q & capacity=%q",
 			vol.Spec.VgPattern, vol.Spec.Capacity)
 		klog.Errorf("lvm volume %v - %v", vol.Name, err)
@@ -234,6 +262,12 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 			if vol, err = lvm.UpdateVolGroup(vol, vg.Name); err != nil {
 				klog.Errorf("failed to update volGroup to %v: %v", vg.Name, err)
 				return err
+			}
+			if vol.Spec.Placement != nil {
+				// Reserve before handing the volume to LVM so concurrent
+				// readers on this node account for the imminent peer even
+				// before the informer observes it.
+				c.placementMem.Reserve(vol, vg.Name)
 			}
 			if err = lvm.CreateVolume(vol); err == nil {
 				return lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
@@ -291,7 +325,61 @@ func (c *VolController) getVgPriorityList(vol *apis.LVMVolume) ([]apis.VolumeGro
 	sort.SliceStable(filteredVgs, func(i, j int) bool {
 		return filteredVgs[i].Free.Cmp(filteredVgs[j].Free) < 0
 	})
-	return filteredVgs, nil
+
+	// Without placement intent, the legacy "least free usable vg" order is
+	// returned untouched. This function is intentionally lock-free: the
+	// caller (syncVol) owns the per-group selection lock.
+	if vol.Spec.Placement == nil {
+		return filteredVgs, nil
+	}
+
+	queryFn := func(ns, group string) ([]*unstructured.Unstructured, error) {
+		objs, err := c.volIndexer.ByIndex(PlacementGroupIndex, ns+"/"+group)
+		if err != nil {
+			return nil, fmt.Errorf("lookup placement group %q: %w", ns+"/"+group, err)
+		}
+		vols := make([]*unstructured.Unstructured, 0, len(objs))
+		for _, obj := range objs {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				return nil, fmt.Errorf("lookup placement group %q: expected *unstructured.Unstructured, got %T", ns+"/"+group, obj)
+			}
+			vols = append(vols, u)
+		}
+		return vols, nil
+	}
+
+	stats, deleted, err := readOccupancy(vol, queryFn, c.placementMem)
+	if err != nil {
+		// Fail closed for required policies: an incomplete peer set must
+		// not be guessed around. Returning the error requeues the volume
+		// instead of marking it Failed. Preferred policies degrade to the
+		// zero-value stats and let the policy engine rank normally.
+		if isRequiredPlacementPolicy(vol.Spec.Placement.Policy) {
+			return nil, fmt.Errorf("failed to read placement occupancy for group %q: %w", vol.Spec.Placement.Group, err)
+		}
+		klog.Warningf("placement occupancy unavailable for group %q on node %s, using empty stats: %v",
+			vol.Spec.Placement.Group, lvm.NodeID, err)
+		stats = peerStats{}
+		deleted = nil
+	}
+
+	result, err := applyPlacementPolicy(filteredVgs, vol.Spec.Placement, stats, deleted)
+	if err != nil {
+		return nil, err
+	}
+	if result.Retry {
+		// Peers exist but have not picked a VG yet. Requeue rather than
+		// failing the volume: the next sync can make a safe decision.
+		return nil, fmt.Errorf("placement peers not yet assigned, retrying: group %q", vol.Spec.Placement.Group)
+	}
+	return result.Vgs, nil
+}
+
+// isRequiredPlacementPolicy reports whether policy must fail closed when the
+// peer set cannot be read.
+func isRequiredPlacementPolicy(policy string) bool {
+	return policy == apis.PlacementAffinityRequired || policy == apis.PlacementAntiAffinityRequired
 }
 
 func (c *VolController) transformLVMError(err error) *apis.VolumeError {
@@ -321,6 +409,10 @@ func (c *VolController) Run(threadiness int, stopCh <-chan struct{}) error {
 
 	// Start the informer factories to begin populating the informer caches
 	klog.Info("Starting Vol controller")
+
+	// Expire abandoned reservations and old tombstones in the background.
+	// Started once with the controller; it returns when stopCh closes.
+	go c.placementMem.runJanitor(stopCh)
 
 	// Wait for the k8s caches to be synced before starting workers
 	klog.Info("Waiting for informer caches to sync")
