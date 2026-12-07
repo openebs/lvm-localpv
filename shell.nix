@@ -4,12 +4,12 @@ let
   pkgs = import sources.nixpkgs { };
   go = import ./nix/go.nix { inherit pkgs; };
   chart = import ./nix/chart.nix { inherit pkgs; };
-  preflight = import ./nix/preflight.nix { inherit pkgs; };
+  openshift-preflight = import "${sources.linux-utils}/nix/openshift-preflight.nix" { inherit pkgs; };
 in
 pkgs.mkShell {
   name = "lvm-shell";
   inputsFrom = [ go ];
-  buildInputs = chart.buildInputs ++ preflight.buildInputs ++ (with pkgs; [
+  buildInputs = chart.buildInputs ++ openshift-preflight.buildInputs ++ (with pkgs; [
     git
     kubectl
     gnumake
