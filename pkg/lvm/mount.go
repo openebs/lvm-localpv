@@ -244,7 +244,7 @@ func MountBlock(vol *apis.LVMVolume, mountinfo *MountInfo, podLVInfo *PodLVInfo)
 	// published volume after a restart, and a second bind mount would stack on the first.
 	published, err := isBlockPublished(mounter, target, devicePath)
 	if err != nil {
-		return status.Errorf(codes.Internal, "Could not check if %q is published: %v", target, err)
+		return publishCheckError(target, err)
 	}
 	if published {
 		klog.Infof("NodePublishVolume block device %s is already mounted at %s", devicePath, target)
@@ -314,6 +314,20 @@ func blockDeviceID(path string) (uint64, error) {
 	return uint64(st.Rdev), nil
 }
 
+// publishCheckError maps a failure of the published check to a CSI status. A target
+// already published for a different device is incompatible with this request, which
+// CSI reports as ALREADY_EXISTS. Real stat or mount-check failures stay Internal.
+func publishCheckError(target string, err error) error {
+	if errors.Is(err, errTargetMountedForOtherDevice) {
+		return status.Errorf(codes.AlreadyExists, "Could not publish %q: %v", target, err)
+	}
+	return status.Errorf(codes.Internal, "Could not check if %q is published: %v", target, err)
+}
+
+// errTargetMountedForOtherDevice is returned when the target is already a mount
+// point for a device other than the one being published.
+var errTargetMountedForOtherDevice = errors.New("target is already a mount point for a different device")
+
 // isBlockPublished reports whether target is already the bind mount of devicePath.
 // A target that is a mount point for some other device is an error, not a success.
 func isBlockPublished(mounter mount.Interface, target, devicePath string) (bool, error) {
@@ -339,7 +353,7 @@ func isBlockPublishedWith(
 		return false, err
 	}
 	if targetID != wantID {
-		return false, fmt.Errorf("%q is already a mount point for a different device than %q", target, devicePath)
+		return false, fmt.Errorf("%q is a mount point for a different device than %q: %w", target, devicePath, errTargetMountedForOtherDevice)
 	}
 	return true, nil
 }

@@ -1,10 +1,14 @@
 package lvm
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	mount "k8s.io/mount-utils"
 )
 
@@ -75,11 +79,13 @@ func TestIsBlockPublished(t *testing.T) {
 		target  string
 		want    bool
 		wantErr bool
+		// wantOtherDevice is set when the error must be errTargetMountedForOtherDevice.
+		wantOtherDevice bool
 	}{
-		{"already published to this device", mountedTarget, true, false},
-		{"target is a mount point for another device", otherTarget, false, true},
-		{"existing file that is not a mount point", plainTarget, false, false},
-		{"target that does not exist yet", missingTarget, false, false},
+		{"already published to this device", mountedTarget, true, false, false},
+		{"target is a mount point for another device", otherTarget, false, true, true},
+		{"existing file that is not a mount point", plainTarget, false, false, false},
+		{"target that does not exist yet", missingTarget, false, false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +95,34 @@ func TestIsBlockPublished(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("isBlockPublishedWith(%q) = %v, want %v", tc.target, got, tc.want)
+			}
+			if gotOther := errors.Is(err, errTargetMountedForOtherDevice); gotOther != tc.wantOtherDevice {
+				t.Fatalf("errors.Is(err, errTargetMountedForOtherDevice) = %v, want %v (err = %v)",
+					gotOther, tc.wantOtherDevice, err)
+			}
+		})
+	}
+}
+
+func TestPublishCheckError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{
+			"target mounted for a different device is AlreadyExists",
+			fmt.Errorf("%q is a mount point for a different device: %w", "/t", errTargetMountedForOtherDevice),
+			codes.AlreadyExists,
+		},
+		{"stat failure stays Internal", os.ErrPermission, codes.Internal},
+		{"mount check failure stays Internal", errors.New("mount table unreadable"), codes.Internal},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := status.Code(publishCheckError("/t", tc.err))
+			if got != tc.want {
+				t.Fatalf("code = %v, want %v", got, tc.want)
 			}
 		})
 	}
