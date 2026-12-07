@@ -214,7 +214,7 @@ LocalPV-LVM storageclass supports various parameters for different use cases. Fo
 
 - #### vgpattern (*must* parameter if volgroup is not provided, otherwise optional)
 
-  vgpattern specifies the regular expression for the volume groups on node from which the volumes can be created. The *vgpattern* is the must argument if `volgroup` parameter is not provided in the storageclass. Here, in this case the driver will pick the volume groups matching the vgpattern with enough free capacity to accomodate the volume and will use the one which has largest capacity available for provisioning the volume. More information about vgpattern workflow
+  vgpattern specifies the regular expression for the volume groups on node from which the volumes can be created. The *vgpattern* is the must argument if `volgroup` parameter is not provided in the storageclass. Here, in this case the driver will pick the volume groups matching the vgpattern with enough free capacity to accommodate the volume and will use the one with the least free space that can still accommodate the volume (bin-packing), so that larger volume groups stay available for larger volumes. More information about vgpattern workflow
   is available [here](../design/lvm/storageclass-parameters/vg_pattern.md).
 
   ```yaml
