@@ -42,10 +42,11 @@ const (
 	// placement specs: lvmpv-s0, lvmpv-s1 and lvmpv-s2.
 	placementVgPattern = "^lvmpv-s[0-9]+$"
 
-	// placementVgSize is the size in GiB of each loop-device backed VG. It is
-	// generous enough for the concurrent spec (10 x 5GiB spread over 3 VGs)
-	// without relying on thin provisioning.
-	placementVgSize = 40
+	// placementVgSize is the size in GiB of each sparse loop-device backed VG.
+	// Each VG can hold all concurrent claims (10 x 5GiB), so spreading proves
+	// placement rather than capacity pressure. The sparse backing files do not
+	// consume disk space equal to their nominal size.
+	placementVgSize = 100
 
 	placementBindTimeout          = 240 * time.Second
 	placementVolumeReadyTimeout   = 120 * time.Second

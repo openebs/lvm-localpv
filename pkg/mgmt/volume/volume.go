@@ -292,6 +292,11 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 
 	// In case no vg available or lvm.CreateVolume fails for all vgs, mark
 	// the volume provisioning failed so that controller can reschedule it.
+	// The CR will be deleted, so its final reservation must not be treated as
+	// a peer by a replacement volume while the tombstone is not yet recorded.
+	if vol.Spec.Placement != nil {
+		c.placementMem.ClearReservation(string(vol.UID))
+	}
 	vol.Status.Error = c.transformLVMError(err)
 	return lvm.UpdateVolInfo(vol, lvm.LVMStatusFailed)
 }

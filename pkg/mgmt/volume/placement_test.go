@@ -739,6 +739,28 @@ func TestPlacementMemory(t *testing.T) {
 		}
 	})
 
+	t.Run("reservation entries are immutable snapshots", func(t *testing.T) {
+		mem, _ := newTestPlacementMemory()
+		vol := testTypedVol("vol-1", "uid-1", "node-a", "", p)
+		if !mem.Reserve(vol, "vg-a") {
+			t.Fatal("Reserve was rejected")
+		}
+
+		snapshot := mem.reservationEntries(testClaimNamespace, testGroup)["uid-1"]
+		if snapshot == nil {
+			t.Fatal("reservation snapshot is missing uid-1")
+		}
+		want := *snapshot
+
+		deleted := testTypedVol("vol-1", "uid-1", "node-b", "vg-b", p)
+		if !mem.RecordDeletion(deleted) {
+			t.Fatal("RecordDeletion was rejected")
+		}
+		if !reflect.DeepEqual(*snapshot, want) {
+			t.Fatalf("reservation snapshot changed after RecordDeletion: got %+v, want %+v", *snapshot, want)
+		}
+	})
+
 	t.Run("deletion promotes a reservation to a tombstone", func(t *testing.T) {
 		mem, _ := newTestPlacementMemory()
 		vol := testTypedVol("vol-1", "uid-1", "node-a", "vg-a", p)
@@ -1066,6 +1088,46 @@ func TestReadOccupancy(t *testing.T) {
 		// The observed reservation is cleared, the unseen one remains.
 		if got := mem.Reservations(testClaimNamespace, testGroup); !reflect.DeepEqual(got, map[string]int{"vg-a": 1}) {
 			t.Errorf("Reservations after read = %v, want only the unseen reservation", got)
+		}
+	})
+
+	t.Run("reservation cleanup follows cached volGroup", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			cachedVg    string
+			wantCleared bool
+		}{
+			{name: "empty cached volGroup keeps reservation", cachedVg: "", wantCleared: false},
+			{name: "different cached volGroup keeps reservation", cachedVg: "vg-a", wantCleared: false},
+			{name: "matching cached volGroup clears reservation", cachedVg: "vg-b", wantCleared: true},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				mem, _ := newTestPlacementMemory()
+				mem.Reserve(testTypedVol("peer-a", "uid-1", "node-a", "", p), "vg-b")
+				cached := testUnstructuredVol(testVolSpec{
+					name: "peer-a", uid: "uid-1", node: "node-a", vg: tc.cachedVg, state: "Pending",
+				}, p)
+
+				_, _, err := readOccupancy(self, func(string, string) ([]*unstructured.Unstructured, error) {
+					return []*unstructured.Unstructured{cached}, nil
+				}, mem)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				got := mem.Reservations(testClaimNamespace, testGroup)
+				if tc.wantCleared {
+					if len(got) != 0 {
+						t.Fatalf("Reservations after matching cache observation = %v, want empty", got)
+					}
+					return
+				}
+				if want := map[string]int{"vg-b": 1}; !reflect.DeepEqual(got, want) {
+					t.Fatalf("Reservations after cache observation = %v, want %v", got, want)
+				}
+			})
 		}
 	})
 

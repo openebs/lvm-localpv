@@ -41,9 +41,9 @@ const (
 	antiAffinityUnit = 100
 
 	// placementReservationTTL bounds how long a reservation can outlive the
-	// create call that wrote it. A reservation is cleared as soon as the
-	// volume is observed through the informer, so this TTL only matters when
-	// the informer never sees the volume (crash, API failure, ...).
+	// create call that wrote it. A reservation is cleared once the informer
+	// observes the volume with the same volGroup, so this TTL bounds entries
+	// whose cache observation is absent or stale (crash, API failure, ...).
 	placementReservationTTL = 10 * time.Minute
 
 	// placementTombstoneRetention is how long a deleted volume's occupancy is
@@ -593,9 +593,10 @@ func (m *placementMemory) tombstoneExpired(entry *placementEntry, now time.Time)
 	return entry.deleted && !now.Before(entry.deletedAt.Add(placementTombstoneRetention))
 }
 
-// reservationEntries returns the live, unexpired reservations of a group
-// keyed by UID. Each entry carries the owner node recorded at reservation
-// time so a reschedule cannot leave a phantom local peer behind for the TTL.
+// reservationEntries returns immutable snapshots of the live, unexpired
+// reservations of a group keyed by UID. Each entry carries the owner node
+// recorded at reservation time so a reschedule cannot leave a phantom local
+// peer behind for the TTL.
 func (m *placementMemory) reservationEntries(ns, group string) map[string]*placementEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -606,12 +607,14 @@ func (m *placementMemory) reservationEntries(ns, group string) map[string]*place
 		if entry.deleted || entry.vg == "" || m.reservationExpired(entry, now) {
 			continue
 		}
-		out[uid] = entry
+		e := *entry
+		out[uid] = &e
 	}
 	return out
 }
 
-// deletedEntries returns the unexpired tombstones of a group keyed by UID.
+// deletedEntries returns immutable snapshots of the unexpired tombstones of a
+// group keyed by UID.
 func (m *placementMemory) deletedEntries(ns, group string) map[string]*placementEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -622,7 +625,8 @@ func (m *placementMemory) deletedEntries(ns, group string) map[string]*placement
 		if !entry.deleted || entry.vg == "" || m.tombstoneExpired(entry, now) {
 			continue
 		}
-		out[uid] = entry
+		e := *entry
+		out[uid] = &e
 	}
 	return out
 }
@@ -697,9 +701,10 @@ func (m *placementMemory) runJanitor(stopCh <-chan struct{}) {
 // Live peers come from the index. Reservations are merged into LocalByVg
 // (only when the reservation's recorded owner node matches the volume being
 // placed, so a reschedule cannot leave a phantom local peer) and into
-// GlobalTotal/GlobalAssigned after deduplicating by UID against the live set,
-// then cleared because the informer has now observed them. Tombstones are
-// returned separately so only the anti-affinity policies use them.
+// GlobalTotal/GlobalAssigned after deduplicating by UID against the live set.
+// A reservation is cleared only when the cached CR has the same non-empty
+// volGroup; an empty or stale cached volGroup leaves the reservation in place.
+// Tombstones are returned separately so only the anti-affinity policies use them.
 //
 // On query error a zero peerStats and a nil tombstone map are returned with
 // the error, so the caller can fail closed for required policies.
@@ -720,23 +725,28 @@ func readOccupancy(vol *apis.LVMVolume, query func(ns, group string) ([]*unstruc
 	stats := buildPeerStats(vols, vol)
 	deletedByVg := map[string]int{}
 
-	liveUIDs := make(map[string]struct{}, len(vols))
+	cachedVolGroups := make(map[string]string, len(vols))
 	for _, u := range vols {
 		if u == nil {
 			continue
 		}
 		if uid := string(u.GetUID()); uid != "" {
-			liveUIDs[uid] = struct{}{}
+			vg, _, _ := unstructured.NestedString(u.Object, "spec", "volGroup")
+			cachedVolGroups[uid] = vg
 		}
 	}
 
 	if mem != nil {
-		for uid := range liveUIDs {
-			mem.ClearReservation(uid)
+		reservations := mem.reservationEntries(p.Namespace, p.Group)
+		for uid, entry := range reservations {
+			cachedVg, live := cachedVolGroups[uid]
+			if live && cachedVg != "" && cachedVg == entry.vg {
+				mem.ClearReservation(uid)
+			}
 		}
 
-		for uid, entry := range mem.reservationEntries(p.Namespace, p.Group) {
-			if _, live := liveUIDs[uid]; live {
+		for uid, entry := range reservations {
+			if _, live := cachedVolGroups[uid]; live {
 				continue
 			}
 			// The reservation is a real imminent peer cluster-wide, but it
@@ -751,7 +761,7 @@ func readOccupancy(vol *apis.LVMVolume, query func(ns, group string) ([]*unstruc
 		}
 
 		for uid, entry := range mem.deletedEntries(p.Namespace, p.Group) {
-			if _, live := liveUIDs[uid]; live {
+			if _, live := cachedVolGroups[uid]; live {
 				continue
 			}
 			deletedByVg[entry.vg]++
