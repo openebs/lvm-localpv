@@ -254,10 +254,11 @@ fio-image:
 	@echo "--------------------------------"
 	cd buildscripts/fio && docker build -t ${IMAGE_ORG}/fio:latest ${DBUILD_ARGS} .
 
-# Red Hat container certification checks on the lvm-driver-image build.
-.PHONY: preflight
-preflight: lvm-driver-image
-	./buildscripts/preflight.sh docker-daemon:${IMAGE_ORG}/${CSI_DRIVER}:${IMAGE_TAG}
+# Red Hat container certification checks on the lvm-driver-image build, with linux-utils' openshift-preflight.sh from shell.nix.
+# RunAsNonRoot is allowed to fail as the node plugin must run as root.
+.PHONY: openshift-preflight
+openshift-preflight: lvm-driver-image
+	OPENSHIFT_PREFLIGHT_ALLOWED_FAILURES=RunAsNonRoot openshift-preflight.sh docker-daemon:${IMAGE_ORG}/${CSI_DRIVER}:${IMAGE_TAG}
 
 .PHONY: image-tag
 image-tag:
