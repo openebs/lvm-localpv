@@ -17,6 +17,22 @@ is still controlled by the existing StorageClass `scheduler` parameter and topol
 Placement only filters and orders the eligible VGs on the node that was already
 selected for the volume.
 
+### Local PV scheduling semantics
+
+LVM LocalPV volumes are node-local: a volume is created in a VG on a specific node, and
+the pod using it can only be scheduled to that node. Node selection is therefore a pod
+scheduling concern, not a storage one:
+
+- Multiple volumes of one pod are always on the same node.
+- A StatefulSet that wants single-node multi-disk pins its pods with
+  nodeSelector/affinity; the provisioner then creates all its volumes on that node
+  (WaitForFirstConsumer).
+- Placement only decides which VG on the already-chosen node. Node pinning, if needed,
+  is achieved with existing pod scheduling primitives, not a storage-layer mechanism.
+
+Pre-provisioned (static) PVs carry their own `nodeAffinity` (set at provision time or by
+the administrator), which the scheduler honours; placement does not apply to them.
+
 ## Prerequisites
 
 ### One disk per volume group
