@@ -193,6 +193,25 @@ The ci tests perform a more comprehensive testing, we need to make use of a [Kub
 Sadly at this point in time, the ci tests expect to be running on a throw-away single node [K8s] cluster. \
 This means your development/testing system must be running on this very same node. \
 
+### Multi-node placement e2e
+
+The placement node-pinning spec needs a multi-node cluster. A helper script creates a
+two-node minikube cluster and runs only that spec:
+
+```sh
+$ make minikube-multinode-ci
+```
+
+It builds the driver image with docker (or podman when docker is absent), loads it into
+both nodes, installs the chart and runs the `node pinning` Ginkgo spec. The container
+tool and minikube driver are configurable:
+
+```sh
+$ CONTAINER_TOOL=podman MINIKUBE_DRIVER=kvm2 make minikube-multinode-ci
+```
+
+On a single-node cluster the spec skips itself; the regular `make ci` path is unchanged.
+
 ### Kubernetes Clusters
 
 We suggest a few options for this:
