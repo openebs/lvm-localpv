@@ -192,8 +192,8 @@ func resolveVolumePlacement(
 // input PlacementInfo is aliased or mutated.
 //
 // When the target PVC declares placement as well, the declaration must agree
-// with the source on both group and policy; an explicit conflict is rejected
-// with codes.InvalidArgument instead of being silently overridden.
+// with the source on group, policy, and node pinning; an explicit conflict is
+// rejected with codes.InvalidArgument instead of being silently overridden.
 func restorePlacement(src *lvmapi.LVMVolume, pvcPlacement *lvmapi.PlacementInfo, targetNamespace string) (*lvmapi.PlacementInfo, error) {
 	var srcPlacement *lvmapi.PlacementInfo
 	if src != nil {
@@ -223,6 +223,12 @@ func restorePlacement(src *lvmapi.LVMVolume, pvcPlacement *lvmapi.PlacementInfo,
 			"cannot restore volume: target PVC placement {group: %q, policy: %q} conflicts with source volume placement {group: %q, policy: %q}; a restored volume must keep the source placement group and policy",
 			pvcPlacement.Group, pvcPlacement.Policy,
 			srcPlacement.Group, srcPlacement.Policy)
+	}
+	if pvcPlacement.NodePinning != srcPlacement.NodePinning {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"cannot restore volume: nodePinning mismatch (source=%t, target=%t) for placement group %s/%s; a restored volume must keep the source node-pinning setting",
+			srcPlacement.NodePinning, pvcPlacement.NodePinning,
+			srcPlacement.Namespace, srcPlacement.Group)
 	}
 
 	// Consistent declarations: use the target's placement, defensively pinned

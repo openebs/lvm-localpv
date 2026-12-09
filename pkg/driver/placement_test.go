@@ -17,6 +17,7 @@ limitations under the License.
 package driver
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -442,5 +443,65 @@ func TestRestorePlacement(t *testing.T) {
 		assert.Nil(t, got)
 		assert.Contains(t, err.Error(), `"affinity-required"`, "error must name the source policy")
 		assert.Contains(t, err.Error(), `"anti-affinity-required"`, "error must name the target policy")
+	})
+
+	for _, test := range []struct {
+		name         string
+		sourcePinned bool
+		targetPinned bool
+	}{
+		{
+			name:         "pinned source conflicts with unpinned target",
+			sourcePinned: true,
+			targetPinned: false,
+		},
+		{
+			name:         "unpinned source conflicts with pinned target",
+			sourcePinned: false,
+			targetPinned: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srcPlacement := &lvmapi.PlacementInfo{
+				Group:       "group-a",
+				Policy:      lvmapi.PlacementAffinityRequired,
+				Namespace:   "team-a",
+				NodePinning: test.sourcePinned,
+			}
+			pvc := &lvmapi.PlacementInfo{
+				Group:       "group-a",
+				Policy:      lvmapi.PlacementAffinityRequired,
+				Namespace:   targetNamespace,
+				NodePinning: test.targetPinned,
+			}
+
+			got, err := restorePlacement(newSource(srcPlacement), pvc, targetNamespace)
+
+			require.Error(t, err)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			assert.Nil(t, got)
+			assert.Contains(t, err.Error(), "nodePinning")
+			assert.Contains(t, err.Error(), fmt.Sprintf("source=%t", test.sourcePinned))
+			assert.Contains(t, err.Error(), fmt.Sprintf("target=%t", test.targetPinned))
+		})
+	}
+
+	t.Run("omitted target placement inherits source node pinning", func(t *testing.T) {
+		srcPlacement := &lvmapi.PlacementInfo{
+			Group:       "group-a",
+			Policy:      lvmapi.PlacementAffinityRequired,
+			Namespace:   "team-a",
+			NodePinning: true,
+		}
+
+		got, err := restorePlacement(newSource(srcPlacement), nil, targetNamespace)
+
+		require.NoError(t, err)
+		assert.Equal(t, &lvmapi.PlacementInfo{
+			Group:       "group-a",
+			Policy:      lvmapi.PlacementAffinityRequired,
+			Namespace:   targetNamespace,
+			NodePinning: true,
+		}, got)
 	})
 }

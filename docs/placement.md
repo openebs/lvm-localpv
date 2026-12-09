@@ -36,9 +36,16 @@ node. With `Immediate` binding, the CSI controller chooses a node and provisions
 claim before the pod is scheduled, so same-group claims can otherwise land on different
 nodes. Set `openebs.io/node-pinning: "true"` on the group's claims to make every
 subsequent claim use the owner node of the group's first existing volume. The first
-volume is not restricted. If that node has no eligible VG or insufficient capacity,
-provisioning fails with `ResourceExhausted` instead of falling back to another node.
-The annotation is optional and defaults to off.
+volume is not restricted. The controller uses a direct API lookup rather than its
+informer cache and serializes same-group `CreateVolume` calls through creation of the
+`LVMVolume` resource. Thus a just-created first volume is immediately visible to the
+next claim, and concurrent first claims cannot independently choose different nodes.
+If an older group already has volumes on multiple nodes, the earliest volume by
+creation timestamp (with UID as the tie-breaker) supplies the pinning owner.
+
+If the pinned node has no eligible VG or insufficient capacity, provisioning fails
+with `ResourceExhausted` instead of falling back to another node. The annotation is
+optional and defaults to off.
 
 Pre-provisioned (static) PVs carry their own `nodeAffinity` (set at provision time or by
 the administrator), which the scheduler honours; placement does not apply to them.
@@ -323,12 +330,23 @@ no volume group satisfies placement policy "anti-affinity-required" for group "r
   anti-affinity for recently deleted volumes and the cache-lag guard used while a
   volume is being created; it does not affect existing volumes.
 - **Snapshot restores do not choose a VG.** A restored volume inherits the source
-  volume's group and policy, re-homed into the target PVC namespace, but its VG is
-  fixed to the snapshot's source VG by the thin restore constraint. The policy is not
-  used to pick a different VG for the restored volume. If the target PVC also declares
-  placement, its group and policy must match the source; an explicit conflict is
-  rejected with `InvalidArgument`. If the source volume has no placement, a declaration
-  on the target PVC is used as-is.
+  volume's group, policy, and node-pinning setting, re-homed into the target PVC
+  namespace, but its VG and node are fixed to the snapshot's source VG and owner node
+  by the thin restore constraint. The policy is not used to pick a different VG for the
+  restored volume. If the target PVC also declares placement, its group, policy, and
+  node-pinning setting must match the source; an explicit conflict is rejected with
+  `InvalidArgument`. To inherit the source declaration, omit the target's placement
+  annotations. If the source volume has no placement, a declaration on the target PVC
+  is used as-is.
+
+  When the effective restore placement has node pinning enabled, the controller checks
+  the target namespace's group with the same direct API lookup used for ordinary
+  creates. An empty group may accept the restore on the snapshot's node. If any
+  existing group volume has a different owner node, the restore is rejected with
+  `InvalidArgument` before a new `LVMVolume` is created, because moving it to the
+  group's pinned node would violate the thin restore constraint. Volumes in the source
+  namespace's group do not constrain a cross-namespace restore; only the re-homed
+  target group is checked.
 - **Placement is frozen at provisioning time.** Group, policy, and node pinning cannot
   be changed on a bound volume. Change them by deleting and re-creating the PVC.
 - **Placement is VG-level.** It cannot distinguish two VGs that share a physical disk,
