@@ -54,5 +54,6 @@ echo "==> Waiting for the driver to be ready"
 kubectl wait --for=condition=ready pod -l role=openebs-lvm -n openebs --timeout=180s
 
 echo "==> Running the node-pinning e2e spec"
+export KUBECONFIG="${KUBECONFIG:-${HOME}/.kube/config}"
 E2E_NODE_EXEC=minikube MINIKUBE_PROFILE="${PROFILE}" DATA_DIR="${DATA_DIR:-/tmp}" \
 	ginkgo -v --focus "node pinning" ./tests/
