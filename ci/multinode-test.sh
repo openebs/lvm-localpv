@@ -44,7 +44,7 @@ rm -rf "${tmp}"
 trap - EXIT
 
 echo "==> Installing the chart"
-helm install lvm-localpv ./deploy/helm/charts -n openebs --create-namespace \
+helm upgrade --install lvm-localpv ./deploy/helm/charts -n openebs --create-namespace \
 	--set lvmPlugin.image.pullPolicy=Never --set analytics.enabled=false \
 	--set 'lvmNode.defaultFormatOptions.ext4=-b 2048' \
 	--set 'lvmNode.thinPoolCreateArgs={--chunksize,128k}'
