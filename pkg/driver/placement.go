@@ -200,6 +200,14 @@ func restorePlacement(src *lvmapi.LVMVolume, pvcPlacement *lvmapi.PlacementInfo,
 		srcPlacement = src.Spec.Placement
 	}
 
+	// Inheriting a placement requires the target claim's namespace; without
+	// PVC metadata the CRD would reject an empty namespace. Fail clearly.
+	if srcPlacement != nil && targetNamespace == "" {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"cannot inherit placement from source volume %q: the CSI provisioner must run with --extra-create-metadata",
+			src.Name)
+	}
+
 	// No source placement: whatever the target claim declared (possibly
 	// nothing) is used as-is, but never aliased.
 	if srcPlacement == nil {
