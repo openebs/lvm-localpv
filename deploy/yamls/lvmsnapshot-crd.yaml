@@ -76,6 +76,12 @@ spec:
             description: SnapStatus string that reflects if the snapshot was created
               successfully
             properties:
+              creationTime:
+                description: |-
+                  CreationTime is when LVM created the snapshot LV, i.e. when the
+                  snapshot was cut. Unset for snapshots created by older versions.
+                format: date-time
+                type: string
               lvSize:
                 anyOf:
                 - type: integer
