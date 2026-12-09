@@ -384,7 +384,7 @@ func createPVOnNode(node string, size int) string {
 	// Minikube node containers have no udev: loop device nodes are not
 	// auto-created after losetup allocates them. Create the nodes up front.
 	_, _, _ = execOnNode(node, "sh", "-c",
-		"for i in 0 1 2 3 4 5 6 7; do [ -e /dev/loop$i ] || mknod -m 666 /dev/loop$i b 7 $i; done")
+		"'for i in 0 1 2 3 4 5 6 7; do [ -e /dev/loop$i ] || mknod -m 666 /dev/loop$i b 7 $i; done'")
 
 	stdout, _, err := execOnNode(node, "losetup", "-f", backingFile, "--show")
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "loop device create on node failed")
