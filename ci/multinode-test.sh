@@ -2,15 +2,53 @@
 # Runs the node-pinning e2e spec on a multi-node minikube cluster.
 #
 # The single-node CI path (make ci) is untouched: this helper is a local,
-# opt-in tool. Container build tool and minikube driver are configurable:
+# opt-in tool. The container build tool is configurable:
 #   CONTAINER_TOOL=docker|podman (default: auto-detected, docker preferred)
-#   MINIKUBE_DRIVER=kvm2 (default; docker/podman also work)
 #   MINIKUBE_PROFILE=lvm-mn (default)
+#
+# The nodes must be KVM VMs. Container-based nodes share the host kernel's
+# loop devices and LVM state, so they cannot provide node-local storage.
 set -euo pipefail
 
 PROFILE="${MINIKUBE_PROFILE:-lvm-mn}"
 DRIVER="${MINIKUBE_DRIVER:-kvm2}"
 K8S_VERSION="${KUBERNETES_VERSION:-v1.34.3}"
+KVM_DEVICE="${KVM_DEVICE:-/dev/kvm}"
+
+check_prerequisites() {
+	if [ "${DRIVER}" != "kvm2" ]; then
+		cat >&2 <<EOF
+ERROR: this test supports only the kvm2 driver (got '${DRIVER}').
+Container-based minikube nodes share the host kernel and LVM state; the none
+driver is single-node. Neither can run this node-local storage test.
+EOF
+		return 1
+	fi
+	if [ ! -e "${KVM_DEVICE}" ]; then
+		cat >&2 <<EOF
+ERROR: KVM is unavailable: ${KVM_DEVICE} does not exist.
+Run on a bare-metal host with hardware virtualization, or enable nested
+virtualization on the VM. This test needs a separate kernel for each node.
+EOF
+		return 1
+	fi
+	if [ ! -r "${KVM_DEVICE}" ] || [ ! -w "${KVM_DEVICE}" ]; then
+		cat >&2 <<EOF
+ERROR: KVM is unavailable: ${KVM_DEVICE} is not readable and writable by ${USER}.
+Grant access and start a new login session:
+  sudo usermod -aG kvm,libvirt ${USER}
+EOF
+		return 1
+	fi
+}
+
+# Allow the prerequisite check to be sourced and tested without starting a
+# cluster. Executing the script still runs the complete test below.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+	return 0
+fi
+check_prerequisites
+
 CONTAINER_TOOL="${CONTAINER_TOOL:-}"
 if [ -z "${CONTAINER_TOOL}" ]; then
 	if command -v docker >/dev/null 2>&1; then CONTAINER_TOOL=docker; else CONTAINER_TOOL=podman; fi
