@@ -33,6 +33,7 @@ import (
 	"github.com/openebs/lvm-localpv/pkg/builder/volbuilder"
 	clientset "github.com/openebs/lvm-localpv/pkg/generated/clientset/internalclientset"
 	informers "github.com/openebs/lvm-localpv/pkg/generated/informer/externalversions"
+	lvmlisters "github.com/openebs/lvm-localpv/pkg/generated/lister/lvm/v1alpha1"
 	"github.com/openebs/lvm-localpv/pkg/lvm"
 	csipayload "github.com/openebs/lvm-localpv/pkg/response"
 	"github.com/openebs/lvm-localpv/pkg/version"
@@ -69,6 +70,10 @@ type controller struct {
 	// pvcLister serves the PVC cache used to resolve placement annotations
 	// declared by the volume request's claim.
 	pvcLister corev1listers.PersistentVolumeClaimLister
+
+	// lvmVolLister serves the volume cache used to find the owner node of an
+	// existing placement group member when node pinning is enabled.
+	lvmVolLister lvmlisters.LVMVolumeLister
 
 	leakProtection *csipv.LeakProtectionController
 
@@ -211,6 +216,8 @@ func (cs *controller) init() error {
 
 	cs.k8sNodeInformer = kubeInformerFactory.Core().V1().Nodes().Informer()
 	cs.lvmNodeInformer = openebsInformerfactory.Local().V1alpha1().LVMNodes().Informer()
+	lvmVolInformer := openebsInformerfactory.Local().V1alpha1().LVMVolumes()
+	cs.lvmVolLister = lvmVolInformer.Lister()
 
 	if err = cs.lvmNodeInformer.AddIndexers(map[string]cache.IndexFunc{
 		LabelIndexName(cs.indexedLabel): LabelIndexFunc(cs.indexedLabel),
@@ -220,13 +227,15 @@ func (cs *controller) init() error {
 
 	go cs.k8sNodeInformer.Run(stopCh)
 	go cs.lvmNodeInformer.Run(stopCh)
+	go lvmVolInformer.Informer().Run(stopCh)
 
 	// wait for all the caches to be populated.
-	klog.Info("waiting for k8s & lvm node informer caches to be synced")
+	klog.Info("waiting for k8s, lvm node & lvm volume informer caches to be synced")
 	cache.WaitForCacheSync(stopCh,
 		cs.k8sNodeInformer.HasSynced,
-		cs.lvmNodeInformer.HasSynced)
-	klog.Info("synced k8s & lvm node informer caches")
+		cs.lvmNodeInformer.HasSynced,
+		lvmVolInformer.Informer().HasSynced)
+	klog.Info("synced k8s, lvm node & lvm volume informer caches")
 
 	klog.Infof("initializing csi provisioning leak protection controller")
 	pvcInformer := kubeInformerFactory.Core().V1().PersistentVolumeClaims()
@@ -308,6 +317,57 @@ func validateRestoreRequestFromSnapshot(lvmSnapCr *lvmapi.LVMSnapshot,
 	return nil
 }
 
+// filterPinnedNodes restricts selected to pinnedNode. An empty pinnedNode
+// means the placement group has no existing volumes, so selection is unchanged.
+func filterPinnedNodes(selected []string, pinnedNode string) []string {
+	if pinnedNode == "" {
+		return selected
+	}
+	return slices.DeleteFunc(selected, func(node string) bool {
+		return node != pinnedNode
+	})
+}
+
+// applyNodePinning restricts the scheduler's candidates to the owner node of
+// an existing volume in the placement group. The first group volume is free to
+// use any candidate because there is no owner node to inherit yet.
+func applyNodePinning(
+	selected []string,
+	placement *lvmapi.PlacementInfo,
+	volumeLister lvmlisters.LVMVolumeLister,
+) ([]string, error) {
+	if placement == nil || !placement.NodePinning {
+		return selected, nil
+	}
+	if volumeLister == nil {
+		return nil, status.Error(codes.Internal, "node-pinning: LVMVolume cache is not initialized")
+	}
+
+	volumes, err := volumeLister.LVMVolumes(lvm.LvmNamespace).List(labels.Everything())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal,
+			"node-pinning: failed to list volumes for placement group %s/%s: %v",
+			placement.Namespace, placement.Group, err)
+	}
+	for _, volume := range volumes {
+		peer := volume.Spec.Placement
+		if peer == nil || peer.Namespace != placement.Namespace || peer.Group != placement.Group {
+			continue
+		}
+
+		pinnedNode := volume.Spec.OwnerNodeID
+		selected = filterPinnedNodes(selected, pinnedNode)
+		if len(selected) == 0 {
+			return nil, status.Errorf(codes.ResourceExhausted,
+				"node-pinning: node %q is not eligible for placement group %s/%s",
+				pinnedNode, placement.Namespace, placement.Group)
+		}
+		return selected, nil
+	}
+
+	return selected, nil
+}
+
 // CreateLVMVolume create new lvm volume for csi volume request.
 // resolvePlacement is only invoked when the volume is genuinely created: an
 // existing volume is returned without consulting the PVC, and a rescheduled
@@ -315,6 +375,7 @@ func validateRestoreRequestFromSnapshot(lvmSnapCr *lvmapi.LVMSnapshot,
 // from the claim).
 func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 	params *VolumeParams,
+	volumeLister lvmlisters.LVMVolumeLister,
 	resolvePlacement func() (*lvmapi.PlacementInfo, error)) (*lvmapi.LVMVolume, error) {
 	volName := strings.ToLower(req.GetName())
 	capacity := strconv.FormatInt(getRoundedCapacity(
@@ -431,6 +492,11 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 			return !ok
 		})
 
+		selected, err = applyNodePinning(selected, placement, volumeLister)
+		if err != nil {
+			return nil, err
+		}
+
 		if len(selected) == 0 {
 			return nil, status.Error(codes.ResourceExhausted, "scheduler failed, not able to select a node to create the PV")
 		}
@@ -529,7 +595,7 @@ func (cs *controller) CreateVolume(
 		return resolveVolumePlacement(
 			cs.pvcLister.PersistentVolumeClaims(params.PVCNamespace), params)
 	}
-	vol, err := CreateLVMVolume(ctx, req, params, resolvePlacement)
+	vol, err := CreateLVMVolume(ctx, req, params, cs.lvmVolLister, resolvePlacement)
 	if err != nil {
 		return nil, err
 	}

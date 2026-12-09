@@ -65,6 +65,8 @@ const (
 	PlacementGroupAnnotation string = "openebs.io/placement-group"
 	// PlacementPolicyAnnotation is the PVC annotation for the placement policy
 	PlacementPolicyAnnotation string = "openebs.io/placement-policy"
+	// NodePinningAnnotation is the PVC annotation for pinning a placement group to one node
+	NodePinningAnnotation string = "openebs.io/node-pinning"
 )
 
 var (

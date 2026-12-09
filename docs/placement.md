@@ -6,16 +6,17 @@ placement. Volume placement lets you override the VG choice per PVC: several PVC
 form a **placement group** and ask the driver to keep their volumes together on the
 same VG, or to spread them over different VGs.
 
-Placement is declared with two PVC annotations instead of a StorageClass parameter
-because the strategy differs from one PVC to the next. A single application may want
-its data volumes on separate disks while keeping a log volume next to its data, and
-both claims can use the same StorageClass. This is the first configuration channel in
-this project that is set on the PVC rather than in the StorageClass.
+Placement is declared with two required PVC annotations and an optional node-pinning
+annotation instead of a StorageClass parameter because the strategy differs from one
+PVC to the next. A single application may want its data volumes on separate disks while
+keeping a log volume next to its data, and both claims can use the same StorageClass.
+This is the first configuration channel in this project that is set on the PVC rather
+than in the StorageClass.
 
-The strategy controls **which VG on a node** is used. Node selection is unchanged and
-is still controlled by the existing StorageClass `scheduler` parameter and topology.
-Placement only filters and orders the eligible VGs on the node that was already
-selected for the volume.
+The strategy controls **which VG on a node** is used. By default, node selection is
+unchanged and is still controlled by the existing StorageClass `scheduler` parameter
+and topology. Placement filters and orders the eligible VGs on the selected node; the
+optional node-pinning annotation can additionally restrict a group to one node.
 
 ### Local PV scheduling semantics
 
@@ -24,11 +25,20 @@ the pod using it can only be scheduled to that node. Node selection is therefore
 scheduling concern, not a storage one:
 
 - Multiple volumes of one pod are always on the same node.
-- A StatefulSet that wants single-node multi-disk pins its pods with
+- A StatefulSet that wants single-node multi-disk can pin its pods with
   nodeSelector/affinity; the provisioner then creates all its volumes on that node
   (WaitForFirstConsumer).
-- Placement only decides which VG on the already-chosen node. Node pinning, if needed,
-  is achieved with existing pod scheduling primitives, not a storage-layer mechanism.
+- Without node pinning, placement only decides which VG on the already-chosen node.
+
+With `WaitForFirstConsumer`, Kubernetes chooses the pod's node before provisioning and
+passes that topology to the CSI controller, so same-pod claims already use the same
+node. With `Immediate` binding, the CSI controller chooses a node and provisions each
+claim before the pod is scheduled, so same-group claims can otherwise land on different
+nodes. Set `openebs.io/node-pinning: "true"` on the group's claims to make every
+subsequent claim use the owner node of the group's first existing volume. The first
+volume is not restricted. If that node has no eligible VG or insufficient capacity,
+provisioning fails with `ResourceExhausted` instead of falling back to another node.
+The annotation is optional and defaults to off.
 
 Pre-provisioned (static) PVs carry their own `nodeAffinity` (set at provision time or by
 the administrator), which the scheduler honours; placement does not apply to them.
@@ -69,11 +79,13 @@ To enable placement on a PVC, both annotations must be present:
 | --- | --- | --- |
 | `openebs.io/placement-group` | Yes | Group name. DNS-1123 label: lowercase letters, digits and `-`, must start and end with a letter or digit, at most 63 characters (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`). |
 | `openebs.io/placement-policy` | Yes | One of `affinity-required`, `affinity-preferred`, `anti-affinity-required`, `anti-affinity-preferred`. Case-sensitive. |
+| `openebs.io/node-pinning` | No (default off) | `true` or `false`, case-insensitive. Requires both placement annotations. When `true`, later group volumes are restricted to the first existing group volume's node. |
 
-A PVC with neither annotation keeps the existing least-free order; the placement
-ordering described below applies only to PVCs that set both annotations. A PVC
-with only one of the two annotations, or with an empty or invalid value, is rejected
-with `InvalidArgument` and stays Pending until the PVC is fixed.
+A PVC with neither placement annotation keeps the existing least-free order; the
+placement ordering described below applies only to PVCs that set both annotations. A
+PVC with only one of the two required annotations, node-pinning without the required
+pair, or an empty or invalid value is rejected with `InvalidArgument` and stays Pending
+until the PVC is fixed.
 
 Groups are isolated per namespace. The driver keys a group by
 `<pvc-namespace>/<group>`, so `default/rustfs-a` and `team-b/rustfs-a` are two
@@ -86,7 +98,8 @@ the **same** group and an affinity policy.
 
 The declaration is frozen into the `LVMVolume` resource when the volume is provisioned.
 Editing the PVC annotations later does not move or re-place an existing volume. To
-change the group or policy, delete and re-create the PVC and its volume.
+change the group, policy, or node-pinning setting, delete and re-create the PVC and its
+volume.
 
 ## Policies
 
@@ -316,8 +329,8 @@ no volume group satisfies placement policy "anti-affinity-required" for group "r
   placement, its group and policy must match the source; an explicit conflict is
   rejected with `InvalidArgument`. If the source volume has no placement, a declaration
   on the target PVC is used as-is.
-- **Placement is frozen at provisioning time.** Group and policy cannot be changed on
-  a bound volume. Change them by deleting and re-creating the PVC.
+- **Placement is frozen at provisioning time.** Group, policy, and node pinning cannot
+  be changed on a bound volume. Change them by deleting and re-creating the PVC.
 - **Placement is VG-level.** It cannot distinguish two VGs that share a physical disk,
   or two volumes in the same VG. One disk per VG is an operational requirement, not
   something the driver can verify.
@@ -344,8 +357,9 @@ Placement is controlled by whoever can write the PVC. There is no separate RBAC 
 for these annotations: a user who may create PVCs can choose any group and policy. In a
 multi-tenant cluster:
 
-- Restrict the two `openebs.io/placement-*` annotations with an admission policy if
-  tenants should not choose their own placement.
+- Restrict the two `openebs.io/placement-*` annotations and
+  `openebs.io/node-pinning` with an admission policy if tenants should not choose their
+  own placement.
 - Use PVC count and capacity quotas to bound how much storage a tenant can consume
   through affinity or anti-affinity choices.
 - Treat placement as a scheduling hint for isolation between workloads, not as a

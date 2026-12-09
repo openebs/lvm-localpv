@@ -53,6 +53,128 @@ func TestRoundOff(t *testing.T) {
 	}
 }
 
+func TestFilterPinnedNodes(t *testing.T) {
+	tests := map[string]struct {
+		selected   []string
+		pinnedNode string
+		want       []string
+	}{
+		"pinned node is eligible": {
+			selected:   []string{"node-b", "node-a", "node-c"},
+			pinnedNode: "node-a",
+			want:       []string{"node-a"},
+		},
+		"pinned node is not eligible": {
+			selected:   []string{"node-b", "node-c"},
+			pinnedNode: "node-a",
+			want:       []string{},
+		},
+		"empty group has no pinned node": {
+			selected:   []string{"node-b", "node-a"},
+			pinnedNode: "",
+			want:       []string{"node-b", "node-a"},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.want, filterPinnedNodes(test.selected, test.pinnedNode))
+		})
+	}
+}
+
+func TestApplyNodePinning(t *testing.T) {
+	oldNamespace := lvm.LvmNamespace
+	lvm.LvmNamespace = "openebs"
+	t.Cleanup(func() { lvm.LvmNamespace = oldNamespace })
+
+	newVolume := func(name, claimNamespace, group, owner string) *lvmapi.LVMVolume {
+		return &lvmapi.LVMVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: lvm.LvmNamespace},
+			Spec: lvmapi.VolumeInfo{
+				OwnerNodeID: owner,
+				Placement: &lvmapi.PlacementInfo{
+					Namespace: claimNamespace,
+					Group:     group,
+					Policy:    lvmapi.PlacementAffinityRequired,
+				},
+			},
+		}
+	}
+
+	volumeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).
+		Local().V1alpha1().LVMVolumes()
+	for _, vol := range []*lvmapi.LVMVolume{
+		newVolume("team-a-group-a", "team-a", "group-a", "node-a"),
+		newVolume("team-b-group-a", "team-b", "group-a", "node-b"),
+		newVolume("team-a-group-b", "team-a", "group-b", "node-b"),
+	} {
+		if err := volumeInformer.Informer().GetIndexer().Add(vol); err != nil {
+			t.Fatalf("failed to add LVMVolume to the informer cache: %v", err)
+		}
+	}
+
+	tests := map[string]struct {
+		selected   []string
+		placement  *lvmapi.PlacementInfo
+		want       []string
+		wantCode   codes.Code
+		wantErrFor string
+	}{
+		"pinning disabled leaves candidates unchanged": {
+			selected: []string{"node-b", "node-a"},
+			placement: &lvmapi.PlacementInfo{
+				Namespace: "team-a", Group: "group-a", NodePinning: false,
+			},
+			want:     []string{"node-b", "node-a"},
+			wantCode: codes.OK,
+		},
+		"existing group volume pins its owner node": {
+			selected: []string{"node-b", "node-a"},
+			placement: &lvmapi.PlacementInfo{
+				Namespace: "team-a", Group: "group-a", NodePinning: true,
+			},
+			want:     []string{"node-a"},
+			wantCode: codes.OK,
+		},
+		"same group name in another namespace is independent": {
+			selected: []string{"node-a", "node-b"},
+			placement: &lvmapi.PlacementInfo{
+				Namespace: "team-b", Group: "group-a", NodePinning: true,
+			},
+			want:     []string{"node-b"},
+			wantCode: codes.OK,
+		},
+		"first group volume is not pinned": {
+			selected: []string{"node-a", "node-b"},
+			placement: &lvmapi.PlacementInfo{
+				Namespace: "team-a", Group: "group-c", NodePinning: true,
+			},
+			want:     []string{"node-a", "node-b"},
+			wantCode: codes.OK,
+		},
+		"ineligible pinned node exhausts capacity": {
+			selected: []string{"node-b", "node-c"},
+			placement: &lvmapi.PlacementInfo{
+				Namespace: "team-a", Group: "group-a", NodePinning: true,
+			},
+			wantCode:   codes.ResourceExhausted,
+			wantErrFor: "node-a",
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := applyNodePinning(test.selected, test.placement, volumeInformer.Lister())
+			assert.Equal(t, test.wantCode, status.Code(err), "unexpected error: %v", err)
+			assert.Equal(t, test.want, got)
+			if test.wantErrFor != "" {
+				assert.ErrorContains(t, err, test.wantErrFor)
+			}
+		})
+	}
+}
+
 func Test_getSnapSize(t *testing.T) {
 	type args struct {
 		params   *SnapshotParams

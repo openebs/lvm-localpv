@@ -135,6 +135,11 @@ type PlacementInfo struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	Namespace string `json:"namespace"`
+
+	// NodePinning, when true, pins the placement group to the node of its first
+	// volume. Used for Immediate binding mode where the controller's scheduler
+	// picks the node at provision time.
+	NodePinning bool `json:"nodePinning,omitempty"`
 }
 
 // VolStatus string that specifies the current state of the volume provisioning request.

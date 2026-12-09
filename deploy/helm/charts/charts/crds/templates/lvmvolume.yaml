@@ -99,6 +99,12 @@ spec:
                     maxLength: 63
                     minLength: 1
                     type: string
+                  nodePinning:
+                    description: |-
+                      NodePinning, when true, pins the placement group to the node of its first
+                      volume. Used for Immediate binding mode where the controller's scheduler
+                      picks the node at provision time.
+                    type: boolean
                   policy:
                     description: Policy is the resolved placement policy.
                     enum:

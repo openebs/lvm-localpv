@@ -103,6 +103,29 @@ func resolveVolumePlacement(
 
 	group, hasGroup := pvc.Annotations[lvm.PlacementGroupAnnotation]
 	policy, hasPolicy := pvc.Annotations[lvm.PlacementPolicyAnnotation]
+	nodePinningValue, hasNodePinning := pvc.Annotations[lvm.NodePinningAnnotation]
+
+	nodePinning := false
+	if hasNodePinning {
+		switch {
+		case strings.EqualFold(nodePinningValue, "true"):
+			nodePinning = true
+		case strings.EqualFold(nodePinningValue, "false"):
+		default:
+			return nil, status.Errorf(codes.InvalidArgument,
+				"PVC %s/%s annotation %q value %s is invalid, allowed values: true, false (case-insensitive)",
+				params.PVCNamespace, params.PVCName, lvm.NodePinningAnnotation,
+				placementDiagnosticValue(nodePinningValue))
+		}
+	}
+
+	// Node pinning only makes sense within a placement group.
+	if hasNodePinning && !hasGroup && !hasPolicy {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"PVC %s/%s sets annotation %q without volume placement: both %q and %q are required",
+			params.PVCNamespace, params.PVCName, lvm.NodePinningAnnotation,
+			lvm.PlacementGroupAnnotation, lvm.PlacementPolicyAnnotation)
+	}
 
 	// No placement declared at all: behave exactly as before.
 	if !hasGroup && !hasPolicy {
@@ -153,9 +176,10 @@ func resolveVolumePlacement(
 	}
 
 	return &lvmapi.PlacementInfo{
-		Group:     group,
-		Policy:    policy,
-		Namespace: params.PVCNamespace,
+		Group:       group,
+		Policy:      policy,
+		Namespace:   params.PVCNamespace,
+		NodePinning: nodePinning,
 	}, nil
 }
 

@@ -62,6 +62,29 @@ func TestResolveVolumePlacement(t *testing.T) {
 			lvm.PlacementGroupAnnotation:  "group-b",
 			lvm.PlacementPolicyAnnotation: lvmapi.PlacementAntiAffinityPreferred,
 		}),
+		newPVC("node-pinning-true", map[string]string{
+			lvm.PlacementGroupAnnotation:  "group-a",
+			lvm.PlacementPolicyAnnotation: lvmapi.PlacementAffinityRequired,
+			lvm.NodePinningAnnotation:     "true",
+		}),
+		newPVC("node-pinning-uppercase", map[string]string{
+			lvm.PlacementGroupAnnotation:  "group-a",
+			lvm.PlacementPolicyAnnotation: lvmapi.PlacementAffinityRequired,
+			lvm.NodePinningAnnotation:     "TrUe",
+		}),
+		newPVC("node-pinning-false", map[string]string{
+			lvm.PlacementGroupAnnotation:  "group-a",
+			lvm.PlacementPolicyAnnotation: lvmapi.PlacementAffinityRequired,
+			lvm.NodePinningAnnotation:     "FALSE",
+		}),
+		newPVC("node-pinning-invalid", map[string]string{
+			lvm.PlacementGroupAnnotation:  "group-a",
+			lvm.PlacementPolicyAnnotation: lvmapi.PlacementAffinityRequired,
+			lvm.NodePinningAnnotation:     "yes",
+		}),
+		newPVC("node-pinning-without-placement", map[string]string{
+			lvm.NodePinningAnnotation: "true",
+		}),
 		newPVC("wrong-policy", map[string]string{
 			lvm.PlacementGroupAnnotation:  "group-a",
 			lvm.PlacementPolicyAnnotation: "bogus-policy",
@@ -146,6 +169,55 @@ func TestResolveVolumePlacement(t *testing.T) {
 				Namespace: namespace,
 			},
 			wantCode: codes.OK,
+		},
+		"node pinning enabled": {
+			namespace: namespace,
+			pvcName:   "node-pinning-true",
+			want: &lvmapi.PlacementInfo{
+				Group:       "group-a",
+				Policy:      lvmapi.PlacementAffinityRequired,
+				Namespace:   namespace,
+				NodePinning: true,
+			},
+			wantCode: codes.OK,
+		},
+		"node pinning value is case insensitive": {
+			namespace: namespace,
+			pvcName:   "node-pinning-uppercase",
+			want: &lvmapi.PlacementInfo{
+				Group:       "group-a",
+				Policy:      lvmapi.PlacementAffinityRequired,
+				Namespace:   namespace,
+				NodePinning: true,
+			},
+			wantCode: codes.OK,
+		},
+		"node pinning explicitly disabled": {
+			namespace: namespace,
+			pvcName:   "node-pinning-false",
+			want: &lvmapi.PlacementInfo{
+				Group:       "group-a",
+				Policy:      lvmapi.PlacementAffinityRequired,
+				Namespace:   namespace,
+				NodePinning: false,
+			},
+			wantCode: codes.OK,
+		},
+		"invalid node pinning value": {
+			namespace: namespace,
+			pvcName:   "node-pinning-invalid",
+			wantCode:  codes.InvalidArgument,
+			contains:  []string{lvm.NodePinningAnnotation, "true", "false"},
+		},
+		"node pinning without placement": {
+			namespace: namespace,
+			pvcName:   "node-pinning-without-placement",
+			wantCode:  codes.InvalidArgument,
+			contains: []string{
+				lvm.NodePinningAnnotation,
+				lvm.PlacementGroupAnnotation,
+				lvm.PlacementPolicyAnnotation,
+			},
 		},
 		"group at the 63 character limit": {
 			namespace: namespace,
