@@ -17,7 +17,7 @@ if [ -z "${CONTAINER_TOOL}" ]; then
 fi
 
 echo "==> Starting minikube: profile=${PROFILE} driver=${DRIVER} nodes=2 k8s=${K8S_VERSION}"
-minikube start -p "${PROFILE}" --driver="${DRIVER}" --nodes=2 \
+minikube start -p "${PROFILE}" --driver="${DRIVER}" --nodes=2 --force \
 	--kubernetes-version="${K8S_VERSION}" --cni=calico --install-addons=false
 
 echo "==> Preparing LVM kernel modules on every node"
