@@ -316,12 +316,12 @@ func UpdateSnapInfo(snap *apis.LVMSnapshot) error {
 		WithLvSize(snapLvSize).
 		WithLabels(labels).Build()
 
-	newSnap.Status.State = LVMStatusReady
-
 	if err != nil {
 		klog.Errorf("Update snapshot failed %s err: %s", snap.Name, err.Error())
 		return err
 	}
+
+	newSnap.Status.State = LVMStatusReady
 
 	_, err = snapbuilder.NewKubeclient().WithNamespace(LvmNamespace).Update(newSnap)
 	return err
