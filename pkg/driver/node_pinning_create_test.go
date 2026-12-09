@@ -200,6 +200,125 @@ func TestCreateLVMVolumeConcurrentFirstClaimsUseOneOwner(t *testing.T) {
 	}
 }
 
+func TestCreateLVMVolumeUsesEarliestPeerAsOwner(t *testing.T) {
+	oldNamespace := lvm.LvmNamespace
+	lvm.LvmNamespace = "openebs"
+	t.Cleanup(func() { lvm.LvmNamespace = oldNamespace })
+
+	base := time.Date(2026, time.December, 9, 1, 0, 0, 0, time.UTC)
+	older := newPinningVolume("z-older", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-a",
+		created: base, uid: "uid-older",
+	})
+	newer := newPinningVolume("a-newer", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-b",
+		created: base.Add(time.Minute), uid: "uid-newer",
+	})
+	tests := []struct {
+		name    string
+		volumes []*lvmapi.LVMVolume
+	}{
+		{name: "earliest peer inserted first", volumes: []*lvmapi.LVMVolume{older, newer}},
+		{name: "earliest peer inserted last", volumes: []*lvmapi.LVMVolume{newer, older}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			objects := make([]runtime.Object, 0, len(test.volumes))
+			for _, volume := range test.volumes {
+				objects = append(objects, volume.DeepCopy())
+			}
+			client := fake.NewSimpleClientset(objects...)
+			operations := newFakeCreateVolumeOperations(client)
+			operations.schedule = func(*csi.CreateVolumeRequest, map[string]int64) []string {
+				// Prefer the newer peer's node so that omitting the pinning filter
+				// or using list order cannot accidentally produce the expected owner.
+				return []string{"node-b", "node-a"}
+			}
+			placement := older.Spec.Placement.DeepCopy()
+			resolver := func() (*lvmapi.PlacementInfo, error) {
+				return placement.DeepCopy(), nil
+			}
+
+			volume, err := createLVMVolume(context.Background(),
+				newPinningCreateRequest("new-volume"), newPinningVolumeParams("team-a"),
+				createLVMVolumeOptions{
+					pinning: newNodePinningController(client), resolvePlacement: resolver,
+					operations: operations,
+				})
+
+			require.NoError(t, err)
+			require.NotNil(t, volume)
+			persisted, err := client.LocalV1alpha1().LVMVolumes(lvm.LvmNamespace).
+				Get(context.Background(), "new-volume", metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, "node-a", persisted.Spec.OwnerNodeID,
+				"the earliest peer must own the group regardless of API list order")
+		})
+	}
+}
+
+func TestCreateLVMVolumeRescheduleExcludesStaleSelf(t *testing.T) {
+	oldNamespace := lvm.LvmNamespace
+	lvm.LvmNamespace = "openebs"
+	t.Cleanup(func() { lvm.LvmNamespace = oldNamespace })
+
+	base := time.Date(2026, time.December, 9, 1, 0, 0, 0, time.UTC)
+	staleSelf := newPinningVolume("rescheduled-volume", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-b",
+		created: base.Add(-time.Minute), uid: "old-uid",
+	})
+	staleSelf.Spec.Capacity = "1048576" // The request's rounded 1 Mi capacity.
+	peer := newPinningVolume("peer", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-a",
+		created: base, uid: "peer-uid",
+	})
+	client := fake.NewSimpleClientset(staleSelf, peer)
+	operations := newFakeCreateVolumeOperations(client)
+	operations.schedule = func(*csi.CreateVolumeRequest, map[string]int64) []string {
+		// The deleted CR is older and its owner is preferred by the scheduler.
+		// Treating it as a peer would therefore persist the wrong owner.
+		return []string{"node-b", "node-a"}
+	}
+	operations.waitForVolume = func(
+		_ context.Context, volume *lvmapi.LVMVolume,
+	) (*lvmapi.LVMVolume, bool, error) {
+		if volume.UID == staleSelf.UID {
+			// Reproduce a stale API/cache view: the real waiter has deleted the
+			// failed CR, but the fake API deliberately continues to return it.
+			return volume, true, status.Error(codes.ResourceExhausted, "reschedule for test")
+		}
+		return volume, false, nil
+	}
+	volumes := client.LocalV1alpha1().LVMVolumes(lvm.LvmNamespace)
+	provisionVolume := operations.provisionVolume
+	operations.provisionVolume = func(volume *lvmapi.LVMVolume) (*lvmapi.LVMVolume, error) {
+		// Allow the replacement create after pinning has observed the stale CR.
+		if err := volumes.Delete(context.Background(), staleSelf.Name, metav1.DeleteOptions{}); err != nil {
+			return nil, err
+		}
+		return provisionVolume(volume)
+	}
+	resolver := func() (*lvmapi.PlacementInfo, error) {
+		t.Fatal("a rescheduled volume must retain its previous placement")
+		return nil, nil
+	}
+
+	volume, err := createLVMVolume(context.Background(),
+		newPinningCreateRequest(staleSelf.Name), newPinningVolumeParams("team-a"),
+		createLVMVolumeOptions{
+			pinning: newNodePinningController(client), resolvePlacement: resolver,
+			operations: operations,
+		})
+
+	require.NoError(t, err)
+	require.NotNil(t, volume)
+	persisted, err := volumes.Get(context.Background(), staleSelf.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "node-a", persisted.Spec.OwnerNodeID,
+		"the deleted CR must not pin its replacement away from the remaining peer")
+}
+
 func TestCreateLVMVolumeRestoreNodePinning(t *testing.T) {
 	oldNamespace := lvm.LvmNamespace
 	lvm.LvmNamespace = "openebs"

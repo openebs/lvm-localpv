@@ -71,6 +71,32 @@ func newPinningVolume(name string, opts pinningVolumeOptions) *lvmapi.LVMVolume 
 	}
 }
 
+func TestPlacementGroupLockTableDeletesIdleEntry(t *testing.T) {
+	var table placementGroupLockTable
+	const key = "team-a/group-a"
+
+	unlock := table.Lock(key)
+	unlock()
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	assert.NotContains(t, table.locks, key,
+		"an idle placement group must not remain in the lock table")
+}
+
+func TestPlacementGroupLockTableKeepsActiveEntry(t *testing.T) {
+	var table placementGroupLockTable
+	const key = "team-a/group-a"
+
+	unlock := table.Lock(key)
+	defer unlock()
+
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	assert.Contains(t, table.locks, key,
+		"a held placement group lock must remain available to waiters")
+}
+
 func TestApplyNodePinningUsesAPI(t *testing.T) {
 	oldNamespace := lvm.LvmNamespace
 	lvm.LvmNamespace = "openebs"

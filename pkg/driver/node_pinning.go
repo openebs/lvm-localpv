@@ -46,9 +46,14 @@ type volumeIdentity struct {
 	uid  types.UID
 }
 
+type placementGroupLock struct {
+	mu         sync.Mutex
+	references int
+}
+
 type placementGroupLockTable struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*placementGroupLock
 }
 
 // Lock lazily creates and acquires the mutex for key. The table's zero value is
@@ -56,17 +61,29 @@ type placementGroupLockTable struct {
 func (t *placementGroupLockTable) Lock(key string) func() {
 	t.mu.Lock()
 	if t.locks == nil {
-		t.locks = map[string]*sync.Mutex{}
+		t.locks = map[string]*placementGroupLock{}
 	}
 	lock := t.locks[key]
 	if lock == nil {
-		lock = &sync.Mutex{}
+		lock = &placementGroupLock{}
 		t.locks[key] = lock
 	}
+	// Count both holders and waiters before releasing the table mutex, so an
+	// entry cannot be deleted while it is held or about to be acquired.
+	lock.references++
 	t.mu.Unlock()
 
-	lock.Lock()
-	return lock.Unlock
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+
+		t.mu.Lock()
+		lock.references--
+		if lock.references == 0 {
+			delete(t.locks, key)
+		}
+		t.mu.Unlock()
+	}
 }
 
 type nodePinningController struct {
