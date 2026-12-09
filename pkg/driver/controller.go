@@ -427,6 +427,10 @@ func createLVMVolume(
 	var srcVol *lvmapi.LVMVolume // source volume when restoring from a snapshot
 	thinPoolName := params.ThinPoolName
 	// if volume is to be created from snapshot, verify request with snapshot values
+	var (
+		unlock func()
+		locked bool
+	)
 	if req.GetVolumeContentSource() != nil && req.GetVolumeContentSource().GetSnapshot() != nil {
 		snapId := req.GetVolumeContentSource().GetSnapshot().GetSnapshotId()
 		// snapshot ID is of the form <volume-name>@<snapshot-name>
@@ -459,27 +463,39 @@ func createLVMVolume(
 
 		// The restored volume inherits the source volume's placement, re-homed
 		// into the target PVC namespace. Its VG intentionally stays the
-		// snapshot's (see Design Deviation 2).
+		// snapshot's: an LVM thin restore must share the source's VG/thin pool.
 		effectivePlacement, err = restorePlacement(srcVol, placement, params.PVCNamespace)
 		if err != nil {
 			return nil, err
 		}
-		unlock, lockErr := pinning.lock(effectivePlacement)
+		var lockErr error
+		unlock, lockErr = pinning.lock(effectivePlacement)
 		if lockErr != nil {
 			return nil, lockErr
 		}
-		defer unlock()
+		locked = true
+		defer func() {
+			if locked {
+				unlock()
+			}
+		}()
 		if err = pinning.validateRestore(ctx, effectivePlacement, self, owner); err != nil {
 			return nil, err
 		}
 	} else {
 		// Same-group creates must serialize their API-backed lookup, scheduling,
 		// and CR creation. Otherwise two first claims can both see an empty group.
-		unlock, lockErr := pinning.lock(effectivePlacement)
+		var lockErr error
+		unlock, lockErr = pinning.lock(effectivePlacement)
 		if lockErr != nil {
 			return nil, lockErr
 		}
-		defer unlock()
+		locked = true
+		defer func() {
+			if locked {
+				unlock()
+			}
+		}()
 
 		nmap, err := operations.getNodeMap(params, capacity)
 		if err != nil {
@@ -555,6 +571,12 @@ func createLVMVolume(
 	}
 
 	vol, err = operations.provisionVolume(volObj)
+	// The CR exists now, so the next same-group create sees it through the
+	// direct API read. Do not hold the lock while waiting for the node agent.
+	if locked {
+		unlock()
+		locked = false
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "not able to provision the volume %s", err.Error())
 	}
