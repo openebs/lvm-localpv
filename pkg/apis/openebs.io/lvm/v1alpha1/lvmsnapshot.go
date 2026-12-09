@@ -70,4 +70,8 @@ type SnapStatus struct {
 
 	// LvSize specifies the size allocated for the snapshot in the VG
 	LvSize resource.Quantity `json:"lvSize,omitempty"`
+
+	// CreationTime is when LVM created the snapshot LV, i.e. when the
+	// snapshot was cut. Unset for snapshots created by older versions.
+	CreationTime *metav1.Time `json:"creationTime,omitempty"`
 }

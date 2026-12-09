@@ -233,6 +233,10 @@ func (in *LVMVolumeList) DeepCopyObject() runtime.Object {
 func (in *SnapStatus) DeepCopyInto(out *SnapStatus) {
 	*out = *in
 	out.LvSize = in.LvSize.DeepCopy()
+	if in.CreationTime != nil {
+		in, out := &in.CreationTime, &out.CreationTime
+		*out = (*in).DeepCopy()
+	}
 	return
 }
 
