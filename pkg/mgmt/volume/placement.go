@@ -26,6 +26,7 @@ import (
 	klog "k8s.io/klog/v2"
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
+	"github.com/openebs/lvm-localpv/pkg/lvm"
 )
 
 const (
@@ -110,18 +111,23 @@ type placementResult struct {
 // isolated per tenant even though all LVMVolume CRs share the openebs
 // namespace.
 func placementGroupIndexFunc(obj interface{}) ([]string, error) {
+	// client-go panics when an IndexFunc returns an error. Never propagate
+	// one: a malformed object simply has no placement group.
 	u, ok := obj.(*unstructured.Unstructured)
 	if !ok {
-		return nil, fmt.Errorf("placement index: expected *unstructured.Unstructured, got %T", obj)
+		klog.V(4).Infof("placement index: expected *unstructured.Unstructured, got %T", obj)
+		return nil, nil
 	}
 
 	namespace, _, err := unstructured.NestedString(u.Object, "spec", "placement", "namespace")
 	if err != nil {
-		return nil, fmt.Errorf("placement index: read spec.placement.namespace: %w", err)
+		klog.V(4).Infof("placement index: read spec.placement.namespace: %v", err)
+		return nil, nil
 	}
 	group, _, err := unstructured.NestedString(u.Object, "spec", "placement", "group")
 	if err != nil {
-		return nil, fmt.Errorf("placement index: read spec.placement.group: %w", err)
+		klog.V(4).Infof("placement index: read spec.placement.group: %v", err)
+		return nil, nil
 	}
 	if group == "" {
 		return nil, nil
@@ -170,8 +176,16 @@ func buildPeerStats(vols []*unstructured.Unstructured, self *apis.LVMVolume) pee
 			continue
 		}
 
-		node, _, _ := unstructured.NestedString(u.Object, "spec", "ownerNodeID")
 		vg, _, _ := unstructured.NestedString(u.Object, "spec", "volGroup")
+		// A Failed volume that never got a VG is not an in-flight placement
+		// member: it will never pick a VG, so treating it as unassigned would
+		// make every follower retry until the controller deletes the CR.
+		state, _, _ := unstructured.NestedString(u.Object, "status", "state")
+		if state == lvm.LVMStatusFailed && vg == "" {
+			continue
+		}
+
+		node, _, _ := unstructured.NestedString(u.Object, "spec", "ownerNodeID")
 
 		stats.GlobalTotal++
 		if vg != "" {
@@ -386,23 +400,16 @@ type placementMemory struct {
 // newPlacementMemory builds a store using the supplied clock. A nil clock
 // falls back to time.Now. The janitor (runJanitor) relies on the injected
 // clock only for expiry decisions; its ticker always uses wall time.
-//
-// An optional groupLockTable may be supplied so a controller that keeps its
-// own placementLocks field shares the same janitor-swept instance.
-func newPlacementMemory(now func() time.Time, lockTables ...*groupLockTable) *placementMemory {
+func newPlacementMemory(now func() time.Time) *placementMemory {
 	if now == nil {
 		now = time.Now
-	}
-	locks := newGroupLockTable()
-	if len(lockTables) > 0 && lockTables[0] != nil {
-		locks = lockTables[0]
 	}
 	return &placementMemory{
 		now:    now,
 		cap:    defaultPlacementMemoryCap,
 		groups: map[string]map[string]*placementEntry{},
 		byUID:  map[string]*placementEntry{},
-		locks:  locks,
+		locks:  newGroupLockTable(),
 	}
 }
 
@@ -417,12 +424,6 @@ func (m *placementMemory) size() int {
 // are no longer referenced.
 func (m *placementMemory) Lock(key string) func() {
 	return m.locks.Lock(key)
-}
-
-// LockTable exposes the lock table so a controller that keeps its own field
-// can share the janitor-swept instance.
-func (m *placementMemory) LockTable() *groupLockTable {
-	return m.locks
 }
 
 func groupKey(vol *apis.LVMVolume) (string, bool) {

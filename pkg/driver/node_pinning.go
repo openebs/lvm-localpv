@@ -142,6 +142,14 @@ func listNodePinningPeers(
 		if volume.Name == self.name || (self.uid != "" && volume.UID == self.uid) {
 			continue
 		}
+		// A volume being deleted is going away and must not hold the pin; a
+		// Failed volume that never got a VG is not a real placement member.
+		if volume.DeletionTimestamp != nil {
+			continue
+		}
+		if volume.Status.State == lvm.LVMStatusFailed && volume.Spec.VolGroup == "" {
+			continue
+		}
 		peer := volume.Spec.Placement
 		if peer == nil || peer.Namespace != placement.Namespace || peer.Group != placement.Group {
 			continue
@@ -191,8 +199,13 @@ func applyNodePinning(
 	}
 
 	pinnedNode := peers[0].Spec.OwnerNodeID
+	if pinnedNode == "" {
+		return nil, status.Errorf(codes.ResourceExhausted,
+			"node-pinning: pinning peer %q has no owner node for placement group %s/%s",
+			peers[0].Name, placement.Namespace, placement.Group)
+	}
 	selected = filterPinnedNodes(selected, pinnedNode)
-	if pinnedNode == "" || len(selected) == 0 {
+	if len(selected) == 0 {
 		return nil, status.Errorf(codes.ResourceExhausted,
 			"node-pinning: node %q is not eligible for placement group %s/%s",
 			pinnedNode, placement.Namespace, placement.Group)

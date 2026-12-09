@@ -662,17 +662,17 @@ func TestPlacementGroupIndexFunc(t *testing.T) {
 			want: nil,
 		},
 		{
-			name:    "non-unstructured object is an error",
-			obj:     testTypedVol("vol-1", "uid-1", "node-a", "", nil),
-			wantErr: true,
+			name: "non-unstructured object has no placement group",
+			obj:  testTypedVol("vol-1", "uid-1", "node-a", "", nil),
+			want: nil,
 		},
 		{
-			name: "malformed placement is an error",
+			name: "malformed placement has no placement group",
 			obj: &unstructured.Unstructured{Object: map[string]interface{}{
 				"metadata": map[string]interface{}{"name": "vol-1"},
 				"spec":     map[string]interface{}{"placement": "not-a-map"},
 			}},
-			wantErr: true,
+			want: nil,
 		},
 	}
 
