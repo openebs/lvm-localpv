@@ -370,7 +370,7 @@ func execOnNode(node, cmd string, args ...string) ([]byte, []byte, error) {
 func createPVOnNode(node string, size int) string {
 	ginkgo.By(fmt.Sprintf("Creating PV on node %s", node))
 
-	mktempArgs := []string{"mktemp", "-t", "openebs_lvm_localpv_disk_XXXXX", "--dry-run"}
+	mktempArgs := []string{"-t", "openebs_lvm_localpv_disk_XXXXX", "--dry-run"}
 	if dataDir := os.Getenv("DATA_DIR"); dataDir != "" {
 		mktempArgs = append(mktempArgs, "-p", dataDir)
 	}
