@@ -19,6 +19,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -393,12 +394,16 @@ func deletePlacementStorageClass(name string) {
 // group and policy leaves the claim without placement annotations, which is
 // the legacy path.
 func newPlacementPVC(name, scName, group, policy string) *corev1.PersistentVolumeClaim {
+	return newPlacementPVCWithCapacity(name, scName, group, policy, capacity)
+}
+
+func newPlacementPVCWithCapacity(name, scName, group, policy, size string) *corev1.PersistentVolumeClaim {
 	claim, err := pvc.NewBuilder().
 		WithName(name).
 		WithNamespace(OpenEBSNamespace).
 		WithStorageClass(scName).
 		WithAccessModes(accessModes).
-		WithCapacity(capacity).Build()
+		WithCapacity(size).Build()
 	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(),
 		"while building placement pvc %q", name)
 
@@ -536,4 +541,125 @@ func deletePlacementPVC(name string) {
 			"while waiting for lvmvolume %q of placement pvc %q to be deleted",
 			volName, name)
 	}
+}
+
+// placementNodePinningTest verifies that an Immediate-mode placement group with
+// node-pinning keeps subsequent claims on the first volume's node, even when
+// SpaceWeighted would otherwise prefer another node. It needs a multi-node
+// cluster with node-local VGs (see make minikube-multinode-ci); single-node CI
+// skips it.
+func placementNodePinningTest() {
+	nodes, err := K8sClient.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "while listing cluster nodes")
+	var nodeNames []string
+	for _, n := range nodes.Items {
+		if !n.Spec.Unschedulable {
+			nodeNames = append(nodeNames, n.Name)
+		}
+	}
+	if len(nodeNames) < 2 || os.Getenv("E2E_NODE_EXEC") != "minikube" {
+		ginkgo.Skip("node-pinning e2e requires a multi-node minikube cluster (set E2E_NODE_EXEC=minikube)")
+	}
+	n1, n2 := nodeNames[0], nodeNames[1]
+
+	// Two nodes, same VG name, different sizes: n1=40Gi, n2=80Gi. The first
+	// 50Gi claim can only fit on n2, leaving n2 with less free space than n1.
+	// Without pinning, SpaceWeighted would prefer n1 for the next claim.
+	const vgName = "lvmpv-pin"
+	type nodeVg struct {
+		node   string
+		device string
+		ready  bool
+	}
+	var vgs []nodeVg
+	defer func() {
+		for i := len(vgs) - 1; i >= 0; i-- {
+			if vgs[i].ready {
+				removeVgOnNode(vgs[i].node, vgName)
+			}
+			removePVOnNode(vgs[i].node, vgs[i].device)
+		}
+	}()
+	for _, spec := range []struct {
+		node string
+		size int
+	}{{n1, 40}, {n2, 80}} {
+		device := createPVOnNode(spec.node, spec.size)
+		vgs = append(vgs, nodeVg{node: spec.node, device: device})
+		createVgOnNode(spec.node, vgName, device)
+		vgs[len(vgs)-1].ready = true
+	}
+	waitForPlacementLVMNodeVgs(vgName)
+
+	scClass := createPlacementStorageClass("node-pinning", "^"+vgName+"$")
+	defer deletePlacementStorageClass(scClass.Name)
+
+	var claims []string
+	defer func() {
+		for i := len(claims) - 1; i >= 0; i-- {
+			deletePlacementPVC(claims[i])
+		}
+	}()
+	newClaim := func(name, group, size string, pinned bool) {
+		claim := newPlacementPVCWithCapacity(name, scClass.Name, group,
+			lvmapi.PlacementAntiAffinityPreferred, size)
+		if pinned {
+			claim.Annotations[lvm.NodePinningAnnotation] = "true"
+		}
+		createPlacementPVC(claim)
+		claims = append(claims, name)
+	}
+	ownerOf := func(name string) string {
+		vol := waitForPlacementVolume(waitForPlacementPVCBound(name))
+		gomega.Expect(vol.Spec.OwnerNodeID).NotTo(gomega.BeEmpty(),
+			"volume %q has no owner node", name)
+		return vol.Spec.OwnerNodeID
+	}
+
+	// First pinned claim (50Gi) can only fit on n2.
+	newClaim("lvmpv-pinning-first", "pin-g", "50Gi", true)
+	firstOwner := ownerOf("lvmpv-pinning-first")
+	gomega.Expect(firstOwner).To(gomega.Equal(n2),
+		"the first 50Gi claim must land on the larger VG on %s", n2)
+
+	// Wait until n1 has more free space than n2, so an unpinned follow-up
+	// would move to n1 under SpaceWeighted.
+	waitForPlacementSpacePreference(vgName, n1, n2)
+
+	// Second pinned claim must stay on the first claim's node.
+	newClaim("lvmpv-pinning-second", "pin-g", "10Gi", true)
+	secondOwner := ownerOf("lvmpv-pinning-second")
+	gomega.Expect(secondOwner).To(gomega.Equal(firstOwner),
+		"node-pinned volumes must stay on the same node")
+
+	// Control: an unpinned claim in a different group must move to n1,
+	// proving the scheduler would otherwise have preferred the other node.
+	newClaim("lvmpv-pinning-control", "pin-control", "10Gi", false)
+	controlOwner := ownerOf("lvmpv-pinning-control")
+	gomega.Expect(controlOwner).To(gomega.Equal(n1),
+		"unpinned control claim should follow SpaceWeighted to %s", n1)
+}
+
+// waitForPlacementSpacePreference waits until the LVMNode stats report more
+// free space for vgName on moreFreeNode than on lessFreeNode.
+func waitForPlacementSpacePreference(vgName, moreFreeNode, lessFreeNode string) {
+	ginkgo.By(fmt.Sprintf("Waiting for %s to have more free space than %s on VG %s",
+		moreFreeNode, lessFreeNode, vgName))
+	nodeClient := nodebuilder.NewKubeclient(nodebuilder.WithKubeConfigPath(KubeConfigPath))
+	gomega.Eventually(func() bool {
+		nodes, err := nodeClient.WithNamespace(OpenEBSNamespace).List(metav1.ListOptions{})
+		if err != nil {
+			return false
+		}
+		free := map[string]int64{}
+		for _, node := range nodes.Items {
+			for _, vg := range node.VolumeGroups {
+				if vg.Name == vgName {
+					free[node.Name] = vg.Free.Value()
+				}
+			}
+		}
+		return free[moreFreeNode] > free[lessFreeNode]
+	}, placementNodeSyncTimeout, 5*time.Second).Should(gomega.BeTrue(),
+		"LVMNode free space did not show the expected preference")
 }
