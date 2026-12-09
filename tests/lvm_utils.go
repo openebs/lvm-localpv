@@ -349,17 +349,26 @@ func VerifyThinPoolManagedTag(vg string, thinpool string, expectTagged bool) {
 }
 
 // execOnNode runs a command as root on the given k8s node. Multi-node minikube
-// clusters execute it through `minikube ssh`; the default single-node path
-// keeps using sudo directly on the host.
+// clusters execute it inside the node's openebs-lvm-plugin container (which has
+// the LVM tools); the default single-node path keeps using sudo on the host.
 func execOnNode(node, cmd string, args ...string) ([]byte, []byte, error) {
 	if os.Getenv("E2E_NODE_EXEC") == "minikube" {
-		profile := os.Getenv("MINIKUBE_PROFILE")
-		if profile == "" {
-			profile = "minikube"
+		// The minikube node image has no LVM tools; run inside the privileged
+		// openebs node plugin container instead.
+		getArgs := []string{"get", "pods", "-n", "openebs", "-l", "app=openebs-lvm-node",
+			"--field-selector", "spec.nodeName=" + node,
+			"-o", "jsonpath={.items[0].metadata.name}"}
+		podOut, _, err := execAtLocal("kubectl", nil, getArgs...)
+		if err != nil {
+			return nil, nil, err
 		}
-		sshArgs := []string{"ssh", "-p", profile, "-n", node, "--", "sudo", cmd}
-		sshArgs = append(sshArgs, args...)
-		return execAtLocal("minikube", nil, sshArgs...)
+		podName := strings.TrimSpace(string(podOut))
+		if podName == "" {
+			return nil, nil, fmt.Errorf("no openebs-lvm-node pod on node %s", node)
+		}
+		execArgs := []string{"exec", "-n", "openebs", podName, "-c", "openebs-lvm-plugin", "--", cmd}
+		execArgs = append(execArgs, args...)
+		return execAtLocal("kubectl", nil, execArgs...)
 	}
 	return execAtLocal("sudo", nil, append([]string{cmd}, args...)...)
 }
