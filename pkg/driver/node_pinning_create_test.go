@@ -19,6 +19,7 @@ package driver
 import (
 	"context"
 	"regexp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 
 	lvmapi "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
 	"github.com/openebs/lvm-localpv/pkg/generated/clientset/internalclientset/fake"
@@ -215,11 +217,18 @@ func TestCreateLVMVolumeUsesEarliestPeerAsOwner(t *testing.T) {
 		created: base.Add(time.Minute), uid: "uid-newer",
 	})
 	tests := []struct {
-		name    string
-		volumes []*lvmapi.LVMVolume
+		name        string
+		volumes     []*lvmapi.LVMVolume
+		reverseList bool
 	}{
-		{name: "earliest peer inserted first", volumes: []*lvmapi.LVMVolume{older, newer}},
-		{name: "earliest peer inserted last", volumes: []*lvmapi.LVMVolume{newer, older}},
+		{
+			name: "earliest peer listed first", reverseList: true,
+			volumes: []*lvmapi.LVMVolume{newer, older},
+		},
+		{
+			name:    "earliest peer listed last",
+			volumes: []*lvmapi.LVMVolume{older, newer},
+		},
 	}
 
 	for _, test := range tests {
@@ -229,6 +238,23 @@ func TestCreateLVMVolumeUsesEarliestPeerAsOwner(t *testing.T) {
 				objects = append(objects, volume.DeepCopy())
 			}
 			client := fake.NewSimpleClientset(objects...)
+			if test.reverseList {
+				// The fake tracker always sorts lists by namespace/name. Reverse
+				// its result so createLVMVolume receives the opposite peer order.
+				client.PrependReactor("list", "lvmvolumes", func(
+					action k8stesting.Action,
+				) (bool, runtime.Object, error) {
+					listAction := action.(k8stesting.ListActionImpl)
+					obj, err := client.Tracker().List(action.GetResource(), listAction.GetKind(),
+						action.GetNamespace(), listAction.GetListOptions())
+					if err != nil {
+						return true, nil, err
+					}
+					list := obj.(*lvmapi.LVMVolumeList)
+					slices.Reverse(list.Items)
+					return true, list, nil
+				})
+			}
 			operations := newFakeCreateVolumeOperations(client)
 			operations.schedule = func(*csi.CreateVolumeRequest, map[string]int64) []string {
 				// Prefer the newer peer's node so that omitting the pinning filter
