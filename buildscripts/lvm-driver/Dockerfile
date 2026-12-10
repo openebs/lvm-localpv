@@ -21,10 +21,13 @@ RUN arch=$(uname -m) && fips=https://cdn-ubi.redhat.com/content/public/ubi/dist/
 # Monitoring off: thin pool autoextend is left to the host's dmeventd and lvm.conf.
 RUN printf 'devices {\n\tuse_devicesfile = 0\n}\nactivation {\n\tudev_sync = 0\n\tudev_rules = 0\n\tmonitoring = 0\n}\n' > /rootfs/etc/lvm/lvmlocal.conf
 
-# Load only the FIPS (+ base) provider, so non-FIPS algorithms can't be fetched even explicitly.
-RUN sed -i -e 's/^default = default_sect$/fips = fips_sect\nbase = base_sect/' \
+# The OpenSSL config only loads the FIPS (+ base) provider, so non-FIPS algorithms can't be fetched even explicitly.
+# The stock config is kept as openssl-no-fips.cnf, used via OPENSSL_CONF when the chart disables FIPS mode.
+RUN cp /rootfs/etc/pki/tls/openssl.cnf /rootfs/etc/pki/tls/openssl-no-fips.cnf \
+ && sed -i -e 's/^default = default_sect$/fips = fips_sect\nbase = base_sect/' \
       -e 's/^\[default_sect\]$/[fips_sect]\nactivate = 1\n\n[base_sect]/' \
-      -e 's/^\[ evp_properties \]$/&\ndefault_properties = fips=yes/' /rootfs/etc/pki/tls/openssl.cnf
+      -e 's/^\[ evp_properties \]$/&\ndefault_properties = fips=yes/' \
+      /rootfs/etc/pki/tls/openssl.cnf
 
 # Rewriting ubi-micro's own files in a new layer fails the Red Hat certification (preflight HasModifiedFiles).
 RUN --mount=from=micro,target=/micro dnf -y -q --setopt install_weak_deps=0 install rsync \
@@ -32,7 +35,6 @@ RUN --mount=from=micro,target=/micro dnf -y -q --setopt install_weak_deps=0 inst
 
 FROM micro
 COPY --from=build /delta /
-ENV OPENSSL_FORCE_FIPS_MODE=1
 
 ARG DBUILD_DATE
 ARG DBUILD_REPO_URL
