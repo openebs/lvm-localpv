@@ -97,6 +97,7 @@ if [ "$GOOS" = "windows" ]; then
 fi
 
 # GOFIPS140 embeds the CMVP-validated Go Cryptographic Module (#5247) and enables FIPS mode by default.
+# When changing it, also update goModuleCMVP in cmd/main.go.
 env CC="$CC" GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -ldflags \
     "-s -w \
     -X github.com/openebs/lvm-localpv/pkg/version.GitCommit=${GIT_COMMIT} \

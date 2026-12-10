@@ -91,6 +91,8 @@ helm install openebs-lvmlocalpv openebs-lvmlocalpv/lvm-localpv --namespace opene
 | `global.imagePullSecrets`                           | Global image pull secrets (merged with local imagePullSecrets and not overridden)                                                  | `[]`                            |
 | `global.imagePullPolicy`                            | Global override for image pull policy                                                       | `""`                            |
 | `global.analytics.enabled`                          | Global override for analytics                                                    | `""`                            |
+| `global.security.fips.enabled`                     | Global override for `security.fips.enabled`                                      | `""`                            |
+| `global.security.fips.enforced`                    | Global override for `security.fips.enforced`                                     | `""`                            |
 | `global.kubeletDir`                                 | Global override for kubelet directory                                                    | `""`                            |
 | `crds.csi.volumeSnapshots.enabled`                  | Enable/Disable installation of VolumeSnapshot-related CRDs                       | `true`                                  |
 | `crds.csi.volumeSnapshots.keep`                     | Keep the VolumeSnapshot-related CRDs on chart uninstall                          | `true`                                  |
@@ -182,6 +184,8 @@ helm install openebs-lvmlocalpv openebs-lvmlocalpv/lvm-localpv --namespace opene
 | `serviceAccount.lvmController.create`               | Create a service account for lvm localpv controller or not                       | `true`                                  |
 | `serviceAccount.lvmController.name`                 | Name for the lvm localpv controller service account                              | `openebs-lvm-controller-sa`             |
 | `analytics.enabled`                                 | Enable or Disable google analytics for the controller                            | `true`                                  |
+| `security.fips.enabled`                             | Run the LVM driver in FIPS mode, ensuring only FIPS-compliant cryptography is used (`GODEBUG=fips140=on` and OpenSSL with only its FIPS provider, else `GODEBUG=fips140=off` and `OPENSSL_CONF` pointing to the stock OpenSSL config). Its TLS connections, e.g. to the Kubernetes API server, then only negotiate FIPS-approved settings. See [FIPS 140-3](../../../docs/fips.md) | `false` |
+| `security.fips.enforced`                            | With `security.fips.enabled`, enforce FIPS mode: `GODEBUG=fips140=only` instead of `on`, so non-approved Go cryptography returns errors or panics instead of being allowed. Meant for testing, not production | `false` |
 
 Specify each parameter using the `--set key=value[,key=value]` argument to `helm install`.
 

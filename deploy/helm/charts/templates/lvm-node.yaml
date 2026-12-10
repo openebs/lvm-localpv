@@ -133,6 +133,7 @@ spec:
             - name: ALLOWED_TOPOLOGIES
               value: {{ .Values.lvmPlugin.allowedTopologies }}
             {{- end }}
+            {{- include "lvmlocalpv.lvmPlugin.fipsEnv" . | nindent 12 }}
           volumeMounts:
             - name: plugin-dir
               mountPath: /plugin

@@ -1572,6 +1572,10 @@ spec:
               value: "lvm-operator"
             - name: OPENEBS_IO_ENABLE_ANALYTICS
               value: "true"
+            - name: GODEBUG
+              value: fips140=off
+            - name: OPENSSL_CONF
+              value: /etc/pki/tls/openssl-no-fips.cnf
           args :
             - "--endpoint=$(OPENEBS_CSI_ENDPOINT)"
             - "--plugin=$(OPENEBS_CONTROLLER_DRIVER)"
@@ -1780,6 +1784,10 @@ spec:
               value: :9500
             - name: ALLOWED_TOPOLOGIES
               value: "kubernetes.io/hostname,"
+            - name: GODEBUG
+              value: fips140=off
+            - name: OPENSSL_CONF
+              value: /etc/pki/tls/openssl-no-fips.cnf
           volumeMounts:
             - name: plugin-dir
               mountPath: /plugin
