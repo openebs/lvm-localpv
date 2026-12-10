@@ -4,9 +4,14 @@ FROM registry.access.redhat.com/ubi9/ubi-micro:9.9@sha256:dbd325b96bcd432dd42816
 FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:e45746866f611d164042b961cd83f1093c4fdb422d9b99fcf23ff951626044f8 AS build
 COPY --from=micro / /rootfs
 COPY almalinux.repo /etc/yum.repos.d/
+# The FIPS provider is the CMVP validated one (#5573): the UBI repos' metadata only lists the latest build, which isn't
+# validated yet, but the validated packages are still on the UBI CDN (localpkg_gpgcheck checks their signature).
 # The removed packages are only pulled in via systemd/pam and are never used by the driver.
-RUN dnf -y -q --installroot /rootfs --setopt reposdir=/etc/yum.repos.d --setopt install_weak_deps=0 --nodocs install \
-      lvm2 device-mapper util-linux ca-certificates xfsprogs e2fsprogs btrfs-progs openssl-fips-provider \
+RUN arch=$(uname -m) && fips=https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/$arch/baseos/os/Packages/o \
+ && dnf -y -q --installroot /rootfs --setopt reposdir=/etc/yum.repos.d --setopt install_weak_deps=0 \
+      --setopt localpkg_gpgcheck=1 --nodocs install \
+      lvm2 device-mapper util-linux ca-certificates xfsprogs e2fsprogs btrfs-progs \
+      $fips/openssl-fips-provider-3.0.7-8.el9.$arch.rpm $fips/openssl-fips-provider-so-3.0.7-8.el9.$arch.rpm \
  && rpm --root /rootfs -e --nodeps --noscripts systemd systemd-pam systemd-rpm-macros dbus dbus-broker dbus-common \
       pam libpwquality cracklib cracklib-dicts shadow-utils libsemanage libdb \
  && rm -f /rootfs/usr/bin/login /rootfs/usr/bin/su /rootfs/usr/sbin/runuser \
