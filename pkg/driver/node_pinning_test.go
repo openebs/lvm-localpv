@@ -18,6 +18,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -190,6 +191,86 @@ func TestApplyNodePinningUsesAPI(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyNodePinningSkipsDeletingPeer(t *testing.T) {
+	oldNamespace := lvm.LvmNamespace
+	lvm.LvmNamespace = "openebs"
+	t.Cleanup(func() { lvm.LvmNamespace = oldNamespace })
+
+	base := time.Date(2026, time.December, 10, 1, 0, 0, 0, time.UTC)
+	deleting := newPinningVolume("deleting", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-b",
+		created: base, uid: "uid-deleting",
+	})
+	deletedAt := metav1.NewTime(base.Add(time.Minute))
+	deleting.DeletionTimestamp = &deletedAt
+	deleting.Finalizers = []string{"test.openebs.io/hold-deletion"}
+	remaining := newPinningVolume("remaining", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-a",
+		created: base.Add(2 * time.Minute), uid: "uid-remaining",
+	})
+	client := fake.NewSimpleClientset(deleting, remaining)
+
+	got, err := applyNodePinning(
+		context.Background(), []string{"node-b", "node-a"},
+		remaining.Spec.Placement.DeepCopy(), volumeIdentity{name: "new-volume"},
+		client.LocalV1alpha1().LVMVolumes(lvm.LvmNamespace),
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-a"}, got,
+		"a peer being deleted must not keep the group pinned to its node")
+}
+
+func TestApplyNodePinningSkipsFailedUnassignedPeer(t *testing.T) {
+	oldNamespace := lvm.LvmNamespace
+	lvm.LvmNamespace = "openebs"
+	t.Cleanup(func() { lvm.LvmNamespace = oldNamespace })
+
+	base := time.Date(2026, time.December, 10, 1, 0, 0, 0, time.UTC)
+	failed := newPinningVolume("failed", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-b",
+		created: base, uid: "uid-failed",
+	})
+	failed.Status.State = lvm.LVMStatusFailed
+	failed.Spec.VolGroup = ""
+	remaining := newPinningVolume("remaining", pinningVolumeOptions{
+		claimNamespace: "team-a", group: "group-a", owner: "node-a",
+		created: base.Add(time.Minute), uid: "uid-remaining",
+	})
+	client := fake.NewSimpleClientset(failed, remaining)
+
+	got, err := applyNodePinning(
+		context.Background(), []string{"node-b", "node-a"},
+		remaining.Spec.Placement.DeepCopy(), volumeIdentity{name: "new-volume"},
+		client.LocalV1alpha1().LVMVolumes(lvm.LvmNamespace),
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"node-a"}, got,
+		"a failed peer that never selected a VG must not own the pin")
+}
+
+func TestApplyNodePinningPropagatesAPIError(t *testing.T) {
+	client := lvmVolumeListFunc(func(
+		context.Context, metav1.ListOptions,
+	) (*lvmapi.LVMVolumeList, error) {
+		return nil, errors.New("API unavailable")
+	})
+	placement := &lvmapi.PlacementInfo{
+		Namespace: "team-a", Group: "group-a", NodePinning: true,
+	}
+
+	got, err := applyNodePinning(
+		context.Background(), []string{"node-a"}, placement,
+		volumeIdentity{name: "new-volume"}, client,
+	)
+
+	assert.Nil(t, got)
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.ErrorContains(t, err, "API unavailable")
 }
 
 func TestApplyNodePinningDeterministicOwner(t *testing.T) {

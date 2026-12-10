@@ -42,6 +42,8 @@ var _ = Describe("[lvmpv] TEST VOLUME PROVISIONING", func() {
 		It("Running placement concurrent Tests", placementConcurrentTest)
 		It("Running placement no-annotation regression Tests", placementNoAnnotationRegressionTest)
 		It("Running node pinning Tests", placementNodePinningTest)
+		It("Running node pinning owner replacement Tests", placementNodePinningOwnerReplacementTest)
+		It("Running node pinning capacity exhaustion Tests", placementNodePinningCapacityExhaustionTest)
 	})
 })
 

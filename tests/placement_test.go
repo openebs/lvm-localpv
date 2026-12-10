@@ -472,11 +472,16 @@ func expectPlacementSpec(vol *lvmapi.LVMVolume, group, policy string) {
 
 // expectPlacementResourceExhaustedEvent waits for the external-provisioner's
 // ProvisioningFailed event carrying the driver's placement exhaustion message.
-// This is the stable signal for "the volume cannot be placed" - the LVMVolume
-// CR itself is deleted by the controller before CreateVolume returns the
-// ResourceExhausted error, so polling the CR would race with that deletion.
 func expectPlacementResourceExhaustedEvent(pvcName string) {
-	ginkgo.By(fmt.Sprintf("Verifying the placement ResourceExhausted event for pvc %q", pvcName))
+	expectPlacementProvisioningFailedEvent(pvcName, "no volume group satisfies placement policy")
+}
+
+// expectPlacementProvisioningFailedEvent waits for a ProvisioningFailed event
+// containing message. This is the stable signal for provisioning exhaustion -
+// the LVMVolume CR is deleted before CreateVolume returns, so polling the CR
+// would race with that deletion.
+func expectPlacementProvisioningFailedEvent(pvcName, message string) {
+	ginkgo.By(fmt.Sprintf("Verifying ProvisioningFailed event for pvc %q containing %q", pvcName, message))
 	gomega.Eventually(func() bool {
 		events, err := K8sClient.CoreV1().Events(OpenEBSNamespace).List(
 			context.Background(),
@@ -493,13 +498,13 @@ func expectPlacementResourceExhaustedEvent(pvcName string) {
 			if event.Reason != "ProvisioningFailed" {
 				continue
 			}
-			if strings.Contains(event.Message, "no volume group satisfies placement policy") {
+			if strings.Contains(event.Message, message) {
 				return true
 			}
 		}
 		return false
 	}, placementExhaustedEventWindow, 5*time.Second).Should(gomega.BeTrue(),
-		"no ProvisioningFailed event with a placement ResourceExhausted message for pvc %q", pvcName)
+		"no ProvisioningFailed event containing %q for pvc %q", message, pvcName)
 }
 
 // expectPlacementPVCPending asserts, over a bounded window, that the claim stays
@@ -638,6 +643,153 @@ func placementNodePinningTest() {
 	controlOwner := ownerOf("lvmpv-pinning-control")
 	gomega.Expect(controlOwner).To(gomega.Equal(n1),
 		"unpinned control claim should follow SpaceWeighted to %s", n1)
+}
+
+type placementNodeVg struct {
+	node   string
+	device string
+	ready  bool
+}
+
+// placementMultiNodeNames returns two schedulable nodes for the opt-in
+// minikube multi-node placement specs. The ordinary single-node CI suite skips.
+func placementMultiNodeNames() []string {
+	nodes, err := K8sClient.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "while listing cluster nodes")
+	var nodeNames []string
+	for _, node := range nodes.Items {
+		if !node.Spec.Unschedulable {
+			nodeNames = append(nodeNames, node.Name)
+		}
+	}
+	if len(nodeNames) < 2 || os.Getenv("E2E_NODE_EXEC") != "minikube" {
+		ginkgo.Skip("node-pinning e2e requires a multi-node minikube cluster (set E2E_NODE_EXEC=minikube)")
+	}
+	return nodeNames
+}
+
+func setupPlacementNodeVgs(vgs *[]placementNodeVg, vgName string, nodes []string, size int) {
+	for _, node := range nodes {
+		device := createPVOnNode(node, size)
+		*vgs = append(*vgs, placementNodeVg{node: node, device: device})
+		createVgOnNode(node, vgName, device)
+		(*vgs)[len(*vgs)-1].ready = true
+	}
+}
+
+func cleanupPlacementNodeVgs(vgs []placementNodeVg, vgName string) {
+	for i := len(vgs) - 1; i >= 0; i-- {
+		vg := vgs[i]
+		if vg.ready {
+			removeVgOnNode(vg.node, vgName)
+		}
+		removePVOnNode(vg.node, vg.device)
+	}
+}
+
+func createNodePinningClaim(name, scName, group, size string) {
+	claim := newPlacementPVCWithCapacity(name, scName, group,
+		lvmapi.PlacementAntiAffinityPreferred, size)
+	claim.Annotations[lvm.NodePinningAnnotation] = "true"
+	createPlacementPVC(claim)
+}
+
+func placementNodePinningOwner(name string) string {
+	vol := waitForPlacementVolume(waitForPlacementPVCBound(name))
+	gomega.Expect(vol.Spec.OwnerNodeID).NotTo(gomega.BeEmpty(),
+		"volume %s has no owner node", name)
+	return vol.Spec.OwnerNodeID
+}
+
+func otherPlacementNode(nodes []string, owner string) string {
+	if nodes[0] == owner {
+		return nodes[1]
+	}
+	return nodes[0]
+}
+
+// placementNodePinningOwnerReplacementTest verifies that deleting the original
+// owner does not release the pin while another group member remains. The
+// remaining member becomes the deterministic owner even though SpaceWeighted
+// would otherwise select the other node.
+func placementNodePinningOwnerReplacementTest() {
+	nodes := placementMultiNodeNames()
+	const vgName = "lvmpv-pin"
+	vgs := []placementNodeVg{}
+	defer func() { cleanupPlacementNodeVgs(vgs, vgName) }()
+	setupPlacementNodeVgs(&vgs, vgName, nodes[:2], 80)
+	waitForPlacementLVMNodeVgs(vgName)
+
+	scClass := createPlacementStorageClass("node-pinning-replacement", "^"+vgName+"$")
+	defer deletePlacementStorageClass(scClass.Name)
+
+	const group = "pin-replacement"
+	first := "lvmpv-pinning-owner-first"
+	second := "lvmpv-pinning-owner-second"
+	replacement := "lvmpv-pinning-owner-replacement"
+	claims := []string{}
+	defer func() {
+		for i := len(claims) - 1; i >= 0; i-- {
+			deletePlacementPVC(claims[i])
+		}
+	}()
+	newClaim := func(name, size string) {
+		createNodePinningClaim(name, scClass.Name, group, size)
+		claims = append(claims, name)
+	}
+
+	newClaim(first, "50Gi")
+	owner := placementNodePinningOwner(first)
+	newClaim(second, "10Gi")
+	gomega.Expect(placementNodePinningOwner(second)).To(gomega.Equal(owner))
+
+	deletePlacementPVC(first)
+	other := otherPlacementNode(nodes, owner)
+	waitForPlacementSpacePreference(vgName, other, owner)
+
+	newClaim(replacement, "10Gi")
+	gomega.Expect(placementNodePinningOwner(replacement)).To(gomega.Equal(owner),
+		"the remaining member must retain the group pin after the original owner is deleted")
+}
+
+// placementNodePinningCapacityExhaustionTest verifies that pinning never falls
+// back to another node when only that other node can satisfy the requested size.
+func placementNodePinningCapacityExhaustionTest() {
+	nodes := placementMultiNodeNames()
+	const vgName = "lvmpv-pin"
+	vgs := []placementNodeVg{}
+	defer func() { cleanupPlacementNodeVgs(vgs, vgName) }()
+	setupPlacementNodeVgs(&vgs, vgName, nodes[:2], 80)
+	waitForPlacementLVMNodeVgs(vgName)
+
+	scClass := createPlacementStorageClass("node-pinning-exhaustion", "^"+vgName+"$")
+	defer deletePlacementStorageClass(scClass.Name)
+
+	const group = "pin-exhaustion"
+	first := "lvmpv-pinning-capacity-first"
+	oversized := "lvmpv-pinning-capacity-oversized"
+	claims := []string{}
+	defer func() {
+		for i := len(claims) - 1; i >= 0; i-- {
+			deletePlacementPVC(claims[i])
+		}
+	}()
+	newClaim := func(name, size string) {
+		createNodePinningClaim(name, scClass.Name, group, size)
+		claims = append(claims, name)
+	}
+
+	newClaim(first, "50Gi")
+	owner := placementNodePinningOwner(first)
+	other := otherPlacementNode(nodes, owner)
+	waitForPlacementSpacePreference(vgName, other, owner)
+
+	// The pinned node has about 30Gi free and the other node 80Gi. A 60Gi
+	// claim therefore has a candidate only on the wrong node and must stay
+	// Pending with a node-pinning ResourceExhausted error.
+	newClaim(oversized, "60Gi")
+	expectPlacementPVCPending(oversized)
+	expectPlacementProvisioningFailedEvent(oversized, "node-pinning:")
 }
 
 // waitForPlacementSpacePreference waits until the LVMNode stats report more

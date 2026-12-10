@@ -195,15 +195,15 @@ This means your development/testing system must be running on this very same nod
 
 ### Multi-node placement e2e
 
-The placement node-pinning spec needs a multi-node cluster. A helper script creates a
-two-node minikube cluster and runs only that spec:
+The placement node-pinning specs need a multi-node cluster. A helper script creates a
+two-node minikube cluster and runs only those specs:
 
 ```sh
 $ make minikube-multinode-ci
 ```
 
 It builds the driver image with docker (or podman when docker is absent), loads it into
-both nodes, installs the chart and runs the `node pinning` Ginkgo spec. The container
+both nodes, installs the chart and runs the `node pinning` Ginkgo specs. The container
 build tool is configurable:
 
 ```sh
