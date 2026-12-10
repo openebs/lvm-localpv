@@ -1,5 +1,5 @@
 # Build stages run natively and cross-build for the target: emulating them under QEMU is very slow.
-FROM --platform=$BUILDPLATFORM golang:1.26.9-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS build
 
 ARG BRANCH
 ARG RELEASE_TAG
