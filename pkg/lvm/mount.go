@@ -17,12 +17,14 @@ package lvm
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"strconv"
 
 	"github.com/openebs/lib-csi/pkg/device/iolimit"
 	mnt "github.com/openebs/lib-csi/pkg/mount"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	klog "k8s.io/klog/v2"
@@ -238,8 +240,19 @@ func MountBlock(vol *apis.LVMVolume, mountinfo *MountInfo, podLVInfo *PodLVInfo)
 
 	mounter := &mount.SafeFormatAndMount{Interface: mount.New(""), Exec: utilexec.New()}
 
+	// NodePublishVolume must be idempotent: kubelet calls it again for an already
+	// published volume after a restart, and a second bind mount would stack on the first.
+	published, err := isBlockPublished(mounter, target, devicePath)
+	if err != nil {
+		return publishCheckError(target, err)
+	}
+	if published {
+		klog.Infof("NodePublishVolume block device %s is already mounted at %s", devicePath, target)
+		return nil
+	}
+
 	// Create the mount point as a file since bind mount device node requires it to be a file
-	err := makeFile(target)
+	err = makeFile(target)
 	if err != nil {
 		return status.Errorf(codes.Internal, "Could not create target file %q: %v", target, err)
 	}
@@ -273,6 +286,76 @@ func MountBlock(vol *apis.LVMVolume, mountinfo *MountInfo, podLVInfo *PodLVInfo)
 		}
 	}
 	return nil
+}
+
+// isBlockTargetMounted reports whether target already is a mount point.
+// A target that does not exist yet is not mounted.
+func isBlockTargetMounted(mounter mount.Interface, target string) (bool, error) {
+	mounted, err := mounter.IsMountPoint(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return mounted, nil
+}
+
+// blockDeviceID returns the device number of the block device node at path.
+// For a bind mounted device node this is the number of the device behind it.
+func blockDeviceID(path string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return 0, fmt.Errorf("%q is not a block device", path)
+	}
+	return uint64(st.Rdev), nil
+}
+
+// publishCheckError maps a failure of the published check to a CSI status. A target
+// already published for a different device is incompatible with this request, which
+// CSI reports as ALREADY_EXISTS. Real stat or mount-check failures stay Internal.
+func publishCheckError(target string, err error) error {
+	if errors.Is(err, errTargetMountedForOtherDevice) {
+		return status.Errorf(codes.AlreadyExists, "Could not publish %q: %v", target, err)
+	}
+	return status.Errorf(codes.Internal, "Could not check if %q is published: %v", target, err)
+}
+
+// errTargetMountedForOtherDevice is returned when the target is already a mount
+// point for a device other than the one being published.
+var errTargetMountedForOtherDevice = errors.New("target is already a mount point for a different device")
+
+// isBlockPublished reports whether target is already the bind mount of devicePath.
+// A target that is a mount point for some other device is an error, not a success.
+func isBlockPublished(mounter mount.Interface, target, devicePath string) (bool, error) {
+	return isBlockPublishedWith(mounter, target, devicePath, blockDeviceID)
+}
+
+func isBlockPublishedWith(
+	mounter mount.Interface,
+	target, devicePath string,
+	deviceID func(string) (uint64, error),
+) (bool, error) {
+	mounted, err := isBlockTargetMounted(mounter, target)
+	if err != nil || !mounted {
+		return false, err
+	}
+
+	targetID, err := deviceID(target)
+	if err != nil {
+		return false, err
+	}
+	wantID, err := deviceID(devicePath)
+	if err != nil {
+		return false, err
+	}
+	if targetID != wantID {
+		return false, fmt.Errorf("%q is a mount point for a different device than %q: %w", target, devicePath, errTargetMountedForOtherDevice)
+	}
+	return true, nil
 }
 
 func setIOLimits(vol *apis.LVMVolume, podLVInfo *PodLVInfo, devicePath string) error {
