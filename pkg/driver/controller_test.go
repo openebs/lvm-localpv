@@ -53,6 +53,36 @@ func TestRoundOff(t *testing.T) {
 	}
 }
 
+func TestFilterPinnedNodes(t *testing.T) {
+	tests := map[string]struct {
+		selected   []string
+		pinnedNode string
+		want       []string
+	}{
+		"pinned node is eligible": {
+			selected:   []string{"node-b", "node-a", "node-c"},
+			pinnedNode: "node-a",
+			want:       []string{"node-a"},
+		},
+		"pinned node is not eligible": {
+			selected:   []string{"node-b", "node-c"},
+			pinnedNode: "node-a",
+			want:       []string{},
+		},
+		"empty group has no pinned node": {
+			selected:   []string{"node-b", "node-a"},
+			pinnedNode: "",
+			want:       []string{"node-b", "node-a"},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, test.want, filterPinnedNodes(test.selected, test.pinnedNode))
+		})
+	}
+}
+
 func Test_getSnapSize(t *testing.T) {
 	type args struct {
 		params   *SnapshotParams

@@ -297,6 +297,14 @@ minikube-ci:
 	@echo "--> Running ci test";
 	./ci/ci-test.sh --provider minikube --reset --datadir .tmp run
 
+# Runs the node-pinning e2e specs on a two-node minikube kvm2 cluster. This is
+# a local, opt-in tool: the single-node CI path (make ci) is unchanged.
+# The container image build tool is configurable via CONTAINER_TOOL.
+.PHONY: minikube-multinode-ci
+minikube-multinode-ci:
+	@echo "--> Running multi-node e2e test";
+	./ci/multinode-test.sh
+
 # Push lvm-driver images
 deploy-images:
 	@DIMAGE="${IMAGE_ORG}/lvm-driver" ./buildscripts/push
