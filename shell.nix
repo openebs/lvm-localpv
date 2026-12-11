@@ -17,7 +17,6 @@ pkgs.mkShell {
     minikube
     which
     curl
-    crane
     cacert
     util-linux
     jq
