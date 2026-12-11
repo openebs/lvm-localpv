@@ -88,6 +88,8 @@ func (c *SnapController) syncSnap(snap *apis.LVMSnapshot) error {
 		err = lvm.DestroySnapshot(snap)
 		if err == nil {
 			err = lvm.RemoveSnapFinalizer(snap)
+			// the snapshot lv is gone whether or not the finalizer update succeeded
+			lvm.UpdateNodeVGStats()
 		}
 	} else {
 		// if the status of the snapshot resource is Pending, then
@@ -96,6 +98,8 @@ func (c *SnapController) syncSnap(snap *apis.LVMSnapshot) error {
 			err = lvm.CreateSnapshot(snap)
 			if err == nil {
 				err = lvm.UpdateSnapInfo(snap)
+				// the snapshot lv exists whether or not the status update succeeded
+				lvm.UpdateNodeVGStats()
 			}
 		}
 	}
