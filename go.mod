@@ -2,7 +2,7 @@ module github.com/openebs/lvm-localpv
 
 go 1.26.0
 
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	github.com/container-storage-interface/spec v1.9.0

@@ -260,6 +260,11 @@ fio-image:
 openshift-preflight: lvm-driver-image
 	OPENSHIFT_PREFLIGHT_ALLOWED_FAILURES=RunAsNonRoot openshift-preflight.sh docker-daemon:${IMAGE_ORG}/${CSI_DRIVER}:${IMAGE_TAG}
 
+# FIPS 140-3 checks on the lvm-driver-image build, with linux-utils' fips-check.sh from shell.nix.
+.PHONY: fips-check
+fips-check: lvm-driver-image
+	FIPS_CHECK_GO_BINARIES=/usr/local/bin/${CSI_DRIVER} fips-check.sh ${IMAGE_ORG}/${CSI_DRIVER}:${IMAGE_TAG}
+
 .PHONY: image-tag
 image-tag:
 	@echo ${IMAGE_TAG}
