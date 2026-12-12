@@ -913,6 +913,7 @@ var (
 	// Time left before the request deadline to still deliver our own error.
 	snapshotReadyReplyMargin = time.Second
 	getLVMSnapshot           = lvm.GetLVMSnapshot
+	deleteLVMSnapshot        = lvm.DeleteSnapshot
 )
 
 // waitForLVMSnapshotReady waits until the node agent marks the lvm snapshot Ready,
@@ -1006,7 +1007,12 @@ func (cs *controller) DeleteSnapshot(
 	unlock := cs.volumeLock.LockVolumeWithSnapshot(snapshotID[0], snapshotID[1])
 	defer unlock()
 
-	if err := lvm.DeleteSnapshot(snapshotID[1]); err != nil {
+	// A snapshot that is already gone is a success: the CSI spec requires
+	// DeleteSnapshot to reply 0 OK when the snapshot does not exist. On an
+	// error csi-snapshotter requeues the VolumeSnapshotContent and keeps its
+	// finalizer on purpose, so the content would then never be deleted.
+	// deleteVolume takes the same NotFound path for the volume.
+	if err := deleteLVMSnapshot(snapshotID[1]); err != nil && !k8serror.IsNotFound(err) {
 		return nil, status.Errorf(
 			codes.Internal,
 			"failed to handle DeleteSnapshot for %s, {%s}",
