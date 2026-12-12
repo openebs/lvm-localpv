@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	lvmapi "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
@@ -123,6 +124,18 @@ func TestWaitForLVMSnapshotReady_ReturnsContextError(t *testing.T) {
 	assert.ErrorContains(t, err, `is still "Pending"`)
 	assert.Equal(t, codes.Canceled, snapshotWaitErrorCode(err))
 	assert.Less(t, time.Since(start), testSnapshotReadyTimeout)
+}
+
+func TestSnapshotCreationTime(t *testing.T) {
+	creationTimestamp := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	statusCreationTime := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	snap := &lvmapi.LVMSnapshot{}
+	snap.CreationTimestamp = metav1.NewTime(creationTimestamp)
+
+	assert.Equal(t, creationTimestamp, snapshotCreationTime(snap))
+
+	snap.Status.CreationTime = &metav1.Time{Time: statusCreationTime}
+	assert.Equal(t, statusCreationTime, snapshotCreationTime(snap))
 }
 
 func TestSnapshotWaitErrorCode(t *testing.T) {

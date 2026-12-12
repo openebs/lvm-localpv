@@ -19,6 +19,7 @@ package lvm
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 var (
@@ -104,6 +105,36 @@ func Test_parseLogicalVolume(t *testing.T) {
 			}
 			if !tt.wantErr && !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("parseLogicalVolume() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseLVTime(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "parses time with offset",
+			raw:  "  2026-11-30 10:00:00 +0530\n",
+			want: "2026-11-30T04:30:00Z",
+		},
+		{name: "empty", raw: "", wantErr: true},
+		{name: "unix timestamp", raw: "1796020000", wantErr: true},
+		{name: "strftime token", raw: "%s", wantErr: true},
+		{name: "no zone", raw: "2026-11-30 10:00:00", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseLVTime(tt.raw)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseLVTime() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err == nil && got.UTC().Format(time.RFC3339) != tt.want {
+				t.Errorf("parseLVTime() = %s, want %s", got.UTC().Format(time.RFC3339), tt.want)
 			}
 		})
 	}

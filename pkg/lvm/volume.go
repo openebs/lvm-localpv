@@ -310,17 +310,26 @@ func UpdateSnapInfo(snap *apis.LVMSnapshot) error {
 		klog.Errorf("Failed to get snapshot LV size %s err: %s", snap.Name, err.Error())
 		return err
 	}
+	// Best effort: the snapshot is already cut, so a missing time must not keep
+	// it from becoming Ready. CreateSnapshot falls back to the CR timestamp.
+	snapTime, timeErr := getLVCreationTime(snapName, snap.Spec.VolGroup)
+	if timeErr != nil {
+		klog.Warningf("Failed to get snapshot LV creation time %s err: %s", snap.Name, timeErr.Error())
+	}
 	snapLvSize := *resource.NewQuantity(int64(snapLvSizeBytes), resource.BinarySI)
 	newSnap, err := snapbuilder.BuildFrom(snap).
 		WithFinalizer(finalizers).
 		WithLvSize(snapLvSize).
 		WithLabels(labels).Build()
 
-	newSnap.Status.State = LVMStatusReady
-
 	if err != nil {
 		klog.Errorf("Update snapshot failed %s err: %s", snap.Name, err.Error())
 		return err
+	}
+
+	newSnap.Status.State = LVMStatusReady
+	if timeErr == nil {
+		newSnap.Status.CreationTime = &metav1.Time{Time: snapTime}
 	}
 
 	_, err = snapbuilder.NewKubeclient().WithNamespace(LvmNamespace).Update(newSnap)

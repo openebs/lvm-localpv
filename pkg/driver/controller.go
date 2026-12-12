@@ -794,7 +794,6 @@ func (cs *controller) CreateSnapshot(
 		return nil, err
 	}
 
-	snapTimeStamp := time.Now().Unix()
 	if snap == nil {
 		// If the snapshot does not exist, provision a new LVMSnapshot CR
 		if err = provisionLVMSnapshot(req); err != nil {
@@ -813,6 +812,7 @@ func (cs *controller) CreateSnapshot(
 			err.Error(),
 		)
 	}
+	ct := snapshotCreationTime(snap)
 	var restoreSize int64
 	if snap.Spec.ThinProvision {
 		restoreSize = snap.Status.LvSize.Value()
@@ -821,7 +821,7 @@ func (cs *controller) CreateSnapshot(
 	return csipayload.NewCreateSnapshotResponseBuilder().
 		WithSourceVolumeID(req.SourceVolumeId).
 		WithSnapshotID(req.SourceVolumeId+"@"+req.Name).
-		WithCreationTime(snapTimeStamp, 0).
+		WithCreationTime(ct.Unix(), 0).
 		WithReadyToUse(true).
 		WithSize(restoreSize).
 		Build(), nil
@@ -953,6 +953,15 @@ func waitForLVMSnapshotReady(ctx context.Context, snapName string, timeout time.
 		// Back off so that a slow snapshot doesn't eat the client-side rate limit of the controller.
 		interval = min(2*interval, snapshotReadyPollMaxInterval)
 	}
+}
+
+// snapshotCreationTime returns when LVM cut the snapshot, falling back to the
+// LVMSnapshot creation time for snapshots created before it was recorded.
+func snapshotCreationTime(snap *lvmapi.LVMSnapshot) time.Time {
+	if snap.Status.CreationTime != nil {
+		return snap.Status.CreationTime.Time
+	}
+	return snap.CreationTimestamp.Time
 }
 
 // snapshotWaitErrorCode maps an error of waitForLVMSnapshotReady to a grpc code
