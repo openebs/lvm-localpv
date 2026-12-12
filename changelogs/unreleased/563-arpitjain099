@@ -1,0 +1,5 @@
+reply OK when the snapshot to delete is already gone
+
+DeleteSnapshot returned INTERNAL for a NotFound from the LVMSnapshot delete, which the
+CSI spec requires to be 0 OK; csi-snapshotter then requeued the VolumeSnapshotContent
+forever and kept its finalizer, so the content was never deleted
