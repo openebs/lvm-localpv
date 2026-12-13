@@ -1549,26 +1549,16 @@ func lvThinExists(vg string, name string) bool {
 }
 
 // isSnapshotExists checks if a snapshot volume exists for the given volumegroup
-// and snapshot name. lvs exits non-zero when the logical volume or its volume
-// group does not exist, which is reported as (false, nil). Any other lvs failure
-// is returned as an error, as it says nothing about the snapshot.
+// and snapshot name. It selects the volume with -S instead of naming it, so lvs
+// exits zero with no output when the volume or its volume group does not exist,
+// and a non-zero exit is always a real lvs failure that is returned as an error.
 func isSnapshotExists(vg, snapVolumeName string) (bool, error) {
-	out, stderr, err := RunCommandSplit(LVList, vg+"/"+snapVolumeName, "--noheadings", "-o", "lv_name")
+	selector := fmt.Sprintf("vg_name=%q && lv_name=%q", vg, snapVolumeName)
+	out, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "lv_name", "-S", selector)
 	if err != nil {
-		if isLVNotFound(stderr) {
-			return false, nil
-		}
 		return false, newExecError(stderr, err)
 	}
 	return snapVolumeName == strings.TrimSpace(string(out)), nil
-}
-
-// isLVNotFound reports whether the stderr of an lvs call on vg/lv says that
-// the logical volume or its volume group does not exist.
-func isLVNotFound(stderr []byte) bool {
-	msg := string(stderr)
-	return strings.Contains(msg, "Failed to find logical volume") ||
-		(strings.Contains(msg, "Volume group") && strings.Contains(msg, "not found"))
 }
 
 // getVGSize get the size in bytes for given volumegroup name
