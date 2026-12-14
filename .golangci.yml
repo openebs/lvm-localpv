@@ -5,8 +5,8 @@ linters:
     # keys. v2.5.0 (goconst 1.8.2) did not. Keep that scope on this branch.
     goconst:
       exclude-types:
-        - call
-        - compositelit
+        - Call
+        - CompositeLit
       ignore-map-keys: true
     revive:
       severity: warning
