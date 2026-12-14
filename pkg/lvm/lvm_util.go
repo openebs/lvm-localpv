@@ -965,14 +965,14 @@ func DestroySnapshot(snap *apis.LVMSnapshot) error {
 	snapVolume := snap.Spec.VolGroup + "/" + getLVMSnapName(snap.Name)
 
 	ok, err := isSnapshotExists(snap.Spec.VolGroup, getLVMSnapName(snap.Name))
-	if !ok {
-		klog.Infof("lvm: snapshot %s does not exist, skipping deletion", snapVolume)
-		return nil
-	}
-
 	if err != nil {
 		klog.Errorf("lvm: error checking for snapshot %s, error: %v", snapVolume, err)
 		return err
+	}
+
+	if !ok {
+		klog.Infof("lvm: snapshot %s does not exist, skipping deletion", snapVolume)
+		return nil
 	}
 
 	args := buildLVMSnapDestroyArgs(snap)
@@ -1548,12 +1548,15 @@ func lvThinExists(vg string, name string) bool {
 	return name == strings.TrimSpace(string(out))
 }
 
-// snapshotExists checks if a snapshot volume exists for the given volumegroup
-// and snapshot name.
+// isSnapshotExists checks if a snapshot volume exists for the given volumegroup
+// and snapshot name. It selects the volume with -S instead of naming it, so lvs
+// exits zero with no output when the volume or its volume group does not exist,
+// and a non-zero exit is always a real lvs failure that is returned as an error.
 func isSnapshotExists(vg, snapVolumeName string) (bool, error) {
-	out, _, err := RunCommandSplit("lvs", vg+"/"+snapVolumeName, "--noheadings", "-o", "lv_name")
+	selector := fmt.Sprintf("vg_name=%q && lv_name=%q", vg, snapVolumeName)
+	out, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "lv_name", "-S", selector)
 	if err != nil {
-		return false, err
+		return false, newExecError(stderr, err)
 	}
 	return snapVolumeName == strings.TrimSpace(string(out)), nil
 }
