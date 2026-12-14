@@ -1,14 +1,14 @@
 let
   sources = import ./nix/sources.nix;
   pkgs = import sources.nixpkgs { };
+  # release-25.05 has no go_1_26. GOTOOLCHAIN=local below will not download one.
+  goPkgs = import sources."nixpkgs-go" { };
 in
 pkgs.mkShell {
   name = "lvm-shell";
   buildInputs = with pkgs; [
     chart-testing
     git
-    go_1_24
-    golangci-lint
     golint
     kubectl
     kubernetes-helm
@@ -26,6 +26,9 @@ pkgs.mkShell {
     lvm2_dmeventd
     nixos-shell
     niv
+  ] ++ [
+    goPkgs.go_1_26
+    goPkgs.golangci-lint
   ] ++ pkgs.lib.optional (builtins.getEnv "IN_NIX_SHELL" == "pure") [ docker-client ];
 
   PRE_COMMIT_ALLOW_NO_CONFIG = 1;
