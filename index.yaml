@@ -3,14 +3,14 @@ entries:
   lvm-localpv:
   - apiVersion: v2
     appVersion: 1.11.0-develop
-    created: "2026-12-11T18:00:51.591125343Z"
+    created: "2026-12-14T10:55:51.843963091Z"
     dependencies:
     - condition: crds.enabled
       name: crds
       repository: ""
       version: 1.11.0-develop
     description: CSI Driver for dynamic provisioning of LVM Persistent Local Volumes.
-    digest: f20995ad400453135d21d47096ef93c6f38c96c27381420ee8b30c8473c4bac3
+    digest: fca21fbd4a6f7f1044a111e5a8a04451fdd1661e6f79752d44684ad4d4f63657
     home: https://openebs.io/
     icon: https://raw.githubusercontent.com/cncf/artwork/master/projects/openebs/icon/color/openebs-icon-color.png
     keywords:
@@ -1270,4 +1270,4 @@ entries:
     urls:
     - https://github.com/openebs/lvm-localpv/releases/download/lvm-localpv-0.5.0/lvm-localpv-0.5.0.tgz
     version: 0.5.0
-generated: "2026-12-11T18:00:51.5900744Z"
+generated: "2026-12-14T10:55:51.842545882Z"
