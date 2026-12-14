@@ -9,7 +9,11 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	mount "k8s.io/mount-utils"
+	utilexec "k8s.io/utils/exec"
+
+	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
 )
 
 func TestIsBlockTargetMounted(t *testing.T) {
@@ -125,5 +129,67 @@ func TestPublishCheckError(t *testing.T) {
 				t.Fatalf("code = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestMountBlockReappliesPodLimitsWhenAlreadyPublished covers the retry path:
+// kubelet calls NodePublishVolume again for an already published volume, and the
+// io limits and QoS are only logged when they fail, so they have to be applied
+// again instead of being skipped.
+func TestMountBlockReappliesPodLimitsWhenAlreadyPublished(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := mount.NewFakeMounter([]mount.MountPoint{{Device: "/dev/dm-1", Path: target}})
+	mounter := &mount.SafeFormatAndMount{Interface: fake, Exec: utilexec.New()}
+
+	vol := &apis.LVMVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "lv"},
+		Spec: apis.VolumeInfo{
+			VolGroup: "vg",
+			Capacity: "1073741824",
+			QoS:      &apis.VolumeQoS{ReadIOPS: "1000"},
+		},
+	}
+	devicePath := GetVolumeDevPath(vol)
+
+	ids := map[string]uint64{devicePath: 1, target: 1}
+	deviceID := func(p string) (uint64, error) {
+		id, ok := ids[p]
+		if !ok {
+			return 0, os.ErrNotExist
+		}
+		return id, nil
+	}
+
+	podLVInfo := &PodLVInfo{UID: "0b6c8f2a-1111-2222-3333-444455556666", LVGroup: "vg"}
+
+	var qosCalls, ioLimitCalls int
+	oldQoS, oldIOLimits, oldEnabled := qosSetter, ioLimitSetter, ioLimitsEnabled
+	qosSetter = func(*apis.LVMVolume, string) error {
+		qosCalls++
+		return nil
+	}
+	ioLimitSetter = func(*apis.LVMVolume, *PodLVInfo, string) error {
+		ioLimitCalls++
+		return nil
+	}
+	ioLimitsEnabled = true
+	t.Cleanup(func() {
+		qosSetter, ioLimitSetter, ioLimitsEnabled = oldQoS, oldIOLimits, oldEnabled
+	})
+
+	if err := mountBlock(mounter, vol, target, podLVInfo, deviceID); err != nil {
+		t.Fatalf("mountBlock on an already published target: %v", err)
+	}
+
+	if qosCalls != 1 {
+		t.Fatalf("QoS applied %d times on the already published path, want 1", qosCalls)
+	}
+	if ioLimitCalls != 1 {
+		t.Fatalf("io limits applied %d times on the already published path, want 1", ioLimitCalls)
 	}
 }

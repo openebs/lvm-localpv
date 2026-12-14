@@ -233,21 +233,34 @@ func MountFilesystem(vol *apis.LVMVolume, mount *MountInfo, podinfo *PodLVInfo) 
 
 // MountBlock mounts the block disk to the specified path
 func MountBlock(vol *apis.LVMVolume, mountinfo *MountInfo, podLVInfo *PodLVInfo) error {
-	target := mountinfo.MountPath
+	mounter := &mount.SafeFormatAndMount{Interface: mount.New(""), Exec: utilexec.New()}
+	return mountBlock(mounter, vol, mountinfo.MountPath, podLVInfo, blockDeviceID)
+}
+
+// mountBlock is MountBlock with the mounter and the device id lookup injected, so the
+// already published path can be exercised without a real device or mount table.
+func mountBlock(
+	mounter *mount.SafeFormatAndMount,
+	vol *apis.LVMVolume,
+	target string,
+	podLVInfo *PodLVInfo,
+	deviceID func(string) (uint64, error),
+) error {
 	devicePath := GetVolumeDevPath(vol)
 
 	mountopt := []string{"bind"}
 
-	mounter := &mount.SafeFormatAndMount{Interface: mount.New(""), Exec: utilexec.New()}
-
 	// NodePublishVolume must be idempotent: kubelet calls it again for an already
 	// published volume after a restart, and a second bind mount would stack on the first.
-	published, err := isBlockPublished(mounter, target, devicePath)
+	published, err := isBlockPublishedWith(mounter, target, devicePath, deviceID)
 	if err != nil {
 		return publishCheckError(target, err)
 	}
 	if published {
 		klog.Infof("NodePublishVolume block device %s is already mounted at %s", devicePath, target)
+		// A limits write that failed on the first publish only logged a warning, so
+		// apply them again here instead of leaving the pod without its limits.
+		applyPodLimits(vol, podLVInfo, devicePath)
 		return nil
 	}
 
@@ -267,25 +280,42 @@ func MountBlock(vol *apis.LVMVolume, mountinfo *MountInfo, podLVInfo *PodLVInfo)
 
 	klog.Infof("NodePublishVolume mounted block device %s at %s", devicePath, target)
 
-	if podLVInfo != nil {
-		if ioLimitsEnabled {
-			if err := setIOLimits(vol, podLVInfo, devicePath); err != nil {
-				klog.Warningf("lvm: error setting io limits: podUid %s, device %s, err=%v",
-					podLVInfo.UID, devicePath, err)
-			} else {
-				klog.Infof("lvm: io limits set for podUid %s, device %s",
-					podLVInfo.UID, devicePath)
-			}
-		}
+	applyPodLimits(vol, podLVInfo, devicePath)
+	return nil
+}
 
-		if vol.Spec.QoS != nil {
-			if err := SetQoSValues(vol, podLVInfo.UID); err != nil {
-				klog.Warningf("lvm: error applying io.max: podUid %s, device %s, err=%v",
-					podLVInfo.UID, devicePath, err)
-			}
+// ioLimitSetter and qosSetter are the io limit and QoS writers used by
+// applyPodLimits. They are variables so a test can see a re-apply happen without a
+// real cgroup tree.
+var (
+	ioLimitSetter = setIOLimits
+	qosSetter     = SetQoSValues
+)
+
+// applyPodLimits applies the per-pod io limits and the volume QoS for devicePath.
+// Both only log a warning when they fail, so this can be called again on a retry to
+// re-apply limits that did not land the first time.
+func applyPodLimits(vol *apis.LVMVolume, podLVInfo *PodLVInfo, devicePath string) {
+	if podLVInfo == nil {
+		return
+	}
+
+	if ioLimitsEnabled {
+		if err := ioLimitSetter(vol, podLVInfo, devicePath); err != nil {
+			klog.Warningf("lvm: error setting io limits: podUid %s, device %s, err=%v",
+				podLVInfo.UID, devicePath, err)
+		} else {
+			klog.Infof("lvm: io limits set for podUid %s, device %s",
+				podLVInfo.UID, devicePath)
 		}
 	}
-	return nil
+
+	if vol.Spec.QoS != nil {
+		if err := qosSetter(vol, podLVInfo.UID); err != nil {
+			klog.Warningf("lvm: error applying io.max: podUid %s, device %s, err=%v",
+				podLVInfo.UID, devicePath, err)
+		}
+	}
 }
 
 // isBlockTargetMounted reports whether target already is a mount point.
@@ -327,12 +357,6 @@ func publishCheckError(target string, err error) error {
 // errTargetMountedForOtherDevice is returned when the target is already a mount
 // point for a device other than the one being published.
 var errTargetMountedForOtherDevice = errors.New("target is already a mount point for a different device")
-
-// isBlockPublished reports whether target is already the bind mount of devicePath.
-// A target that is a mount point for some other device is an error, not a success.
-func isBlockPublished(mounter mount.Interface, target, devicePath string) (bool, error) {
-	return isBlockPublishedWith(mounter, target, devicePath, blockDeviceID)
-}
 
 func isBlockPublishedWith(
 	mounter mount.Interface,
