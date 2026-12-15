@@ -61,6 +61,12 @@ const (
 	LVMCasTypeName string = "localpv-lvm"
 	// FormatOptionsKey for Extra Format Options in storage class
 	FormatOptionsKey string = "openebs.io/format-options"
+	// PlacementGroupAnnotation is the PVC annotation for the placement group name
+	PlacementGroupAnnotation string = "openebs.io/placement-group"
+	// PlacementPolicyAnnotation is the PVC annotation for the placement policy
+	PlacementPolicyAnnotation string = "openebs.io/placement-policy"
+	// NodePinningAnnotation is the PVC annotation for pinning a placement group to one node
+	NodePinningAnnotation string = "openebs.io/node-pinning"
 )
 
 var (

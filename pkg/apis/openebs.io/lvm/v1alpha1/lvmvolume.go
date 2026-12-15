@@ -101,6 +101,10 @@ type VolumeInfo struct {
 	// If not specified, a standard LVM volume will be created.
 	// If specified, the new volume will be created using the defined data source.
 	Source string `json:"source,omitempty"`
+
+	// Placement captures group-aware placement intent declared on the PVC and
+	// resolved by the controller at provision time. Immutable after provisioning.
+	Placement *PlacementInfo `json:"placement,omitempty"`
 }
 
 // VolumeQoS now represents per-volume IO management based on cgroup v2 io.max.
@@ -110,6 +114,32 @@ type VolumeQoS struct {
 	ReadIOPS  string `json:"readIOPS"`
 	WriteBPS  string `json:"writeBPS"`
 	WriteIOPS string `json:"writeIOPS"`
+}
+
+// PlacementInfo describes group-aware placement intent frozen onto the volume
+// at provision time. Volumes with the same group and namespace are peers of
+// one another.
+type PlacementInfo struct {
+	// Group is the placement group name copied from the PVC annotation.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+	Group string `json:"group"`
+
+	// Policy is the resolved placement policy.
+	// +kubebuilder:validation:Enum=affinity-required;affinity-preferred;anti-affinity-required;anti-affinity-preferred
+	Policy string `json:"policy"`
+
+	// Namespace is the namespace of the PVC that declared the placement group.
+	// Groups are isolated per namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// NodePinning, when true, pins the placement group to the node of its first
+	// volume. Used for Immediate binding mode where the controller's scheduler
+	// picks the node at provision time.
+	NodePinning bool `json:"nodePinning,omitempty"`
 }
 
 // VolStatus string that specifies the current state of the volume provisioning request.
@@ -143,4 +173,24 @@ const (
 	// InsufficientCapacity represent lvm vg doesn't
 	// have enough capacity to fit the lv request.
 	InsufficientCapacity VolumeErrorCode = "InsufficientCapacity"
+	// ResourceExhausted represents no volume group satisfies the requested
+	// placement policy on the selected node.
+	ResourceExhausted VolumeErrorCode = "ResourceExhausted"
+)
+
+const (
+	// PlacementAffinityRequired places the volume on a volume group that
+	// already hosts a peer volume from the same placement group.
+	PlacementAffinityRequired = "affinity-required"
+	// PlacementAffinityPreferred prefers volume groups that already host a
+	// peer volume from the same placement group, falling back to any eligible
+	// volume group when none does.
+	PlacementAffinityPreferred = "affinity-preferred"
+	// PlacementAntiAffinityRequired places the volume on a volume group that
+	// hosts no peer volume from the same placement group.
+	PlacementAntiAffinityRequired = "anti-affinity-required"
+	// PlacementAntiAffinityPreferred prefers volume groups that host no peer
+	// volume from the same placement group, falling back to any eligible
+	// volume group when none does.
+	PlacementAntiAffinityPreferred = "anti-affinity-preferred"
 )

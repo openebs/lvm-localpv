@@ -1,0 +1,1 @@
+add group-aware volume placement for LVM LocalPV: two PVC annotations declare affinity/anti-affinity across volume groups, plus an optional node-pinning annotation for Immediate binding mode
