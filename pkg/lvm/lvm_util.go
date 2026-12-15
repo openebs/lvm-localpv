@@ -902,6 +902,39 @@ func getLVSize(lvName, volGroup string) (uint64, error) {
 	return volSize, nil
 }
 
+// lvTimeFormatLVM is the strftime format lvs prints lv_time in. It is set
+// explicitly so a custom report/time_format in lvm.conf can't break parsing.
+// lvTimeFormatGo is the same layout for time.Parse.
+const (
+	lvTimeFormatLVM = "%Y-%m-%d %H:%M:%S %z"
+	lvTimeFormatGo  = "2006-01-02 15:04:05 -0700"
+)
+
+// getLVCreationTime returns the time LVM created the given LV.
+func getLVCreationTime(lvName, volGroup string) (time.Time, error) {
+	lvmVolumeName := volGroup + "/" + lvName
+	args := []string{
+		lvmVolumeName,
+		"--noheadings",
+		"-o", "lv_time",
+		"--config", `report/time_format="` + lvTimeFormatLVM + `"`,
+	}
+	raw, _, err := RunCommandSplit(LVList, args...)
+	if err != nil {
+		return time.Time{}, errors.Wrapf(err, "could not get creation time of volume %v output: %s", lvmVolumeName, string(raw))
+	}
+	return parseLVTime(string(raw))
+}
+
+// parseLVTime parses the lv_time printed by lvs in lvTimeFormatLVM.
+func parseLVTime(raw string) (time.Time, error) {
+	t, err := time.Parse(lvTimeFormatGo, strings.TrimSpace(raw))
+	if err != nil {
+		return time.Time{}, errors.Wrapf(err, "invalid lv_time %q", raw)
+	}
+	return t, nil
+}
+
 func buildLVMSnapCreateArgs(snap *apis.LVMSnapshot) []string {
 	var LVMSnapArg []string
 
