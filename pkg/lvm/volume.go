@@ -18,16 +18,20 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 	klog "k8s.io/klog/v2"
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
+	"github.com/openebs/lvm-localpv/pkg/builder/nodebuilder"
 	"github.com/openebs/lvm-localpv/pkg/builder/snapbuilder"
 	"github.com/openebs/lvm-localpv/pkg/builder/volbuilder"
 )
@@ -333,4 +337,80 @@ func RemoveSnapFinalizer(snap *apis.LVMSnapshot) error {
 
 	_, err := snapbuilder.NewKubeclient().WithNamespace(LvmNamespace).Update(snap)
 	return err
+}
+
+var (
+	// vgStatsTrigger carries "stats are dirty" signals to the single updater
+	// goroutine. Its capacity of one coalesces any number of pending signals.
+	vgStatsTrigger = make(chan struct{}, 1)
+	vgStatsOnce    sync.Once
+	vgStatsMu      sync.Mutex
+)
+
+// UpdateNodeVGStats requests a refresh of the volume group usage reported in
+// this node's LVMNode CR. It is called after lv create/destroy/resize so the
+// controller does not have to wait for the next node polling interval.
+//
+// It never blocks: it only signals a single background updater, so concurrent
+// callers are coalesced into one update that reads the latest VG state, and
+// the caller's path does not wait on `vgs` or the API server.
+//
+// This is best effort: failures are logged, since the periodic node sync will
+// eventually correct the CR.
+func UpdateNodeVGStats() {
+	vgStatsOnce.Do(func() { go runVGStatsUpdater() })
+	select {
+	case vgStatsTrigger <- struct{}{}:
+	default: // an update is already pending and will pick up the latest state
+	}
+}
+
+func runVGStatsUpdater() {
+	for range vgStatsTrigger {
+		if err := SyncNodeVGStats(); err != nil {
+			klog.Warningf("failed to update lvmnode %s/%s volume groups: %v", LvmNamespace, NodeID, err)
+		}
+	}
+}
+
+// SyncNodeVGStats writes the current volume group usage into this node's
+// LVMNode CR. It is the only writer of that field: calls are serialised and
+// the VGs are listed after the lock is taken, so a later call always carries
+// state at least as fresh as an earlier one and can never be overwritten by an
+// older snapshot. The CR is left untouched when nothing changed.
+func SyncNodeVGStats() error {
+	vgStatsMu.Lock()
+	defer vgStatsMu.Unlock()
+	return syncNodeVGStatsLocked()
+}
+
+// SyncNodeVGStatsIfIdle is SyncNodeVGStats for the periodic sync: it does
+// nothing when an operation-triggered update is running or pending, since that
+// update already carries the same or newer state.
+func SyncNodeVGStatsIfIdle() error {
+	if len(vgStatsTrigger) > 0 || !vgStatsMu.TryLock() {
+		return nil
+	}
+	defer vgStatsMu.Unlock()
+	return syncNodeVGStatsLocked()
+}
+
+func syncNodeVGStatsLocked() error {
+	vgs, err := ListLVMVolumeGroup(true)
+	if err != nil {
+		return err
+	}
+	kc := nodebuilder.NewKubeclient().WithNamespace(LvmNamespace)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		node, err := kc.Get(NodeID, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if equality.Semantic.DeepEqual(node.VolumeGroups, vgs) {
+			return nil
+		}
+		node.VolumeGroups = vgs
+		_, err = kc.Update(node)
+		return err
+	})
 }

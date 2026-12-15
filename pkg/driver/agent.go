@@ -481,6 +481,7 @@ func (ns *node) NodeExpandVolume(
 			err.Error(),
 		)
 	}
+	lvm.UpdateNodeVGStats()
 
 	// Expand btrfs filesystem
 	if fsType == "btrfs" {
