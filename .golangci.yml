@@ -1,6 +1,13 @@
 version: "2"
 linters:
   settings:
+    # v2.14 pulls goconst 1.11, which also flags composite literals and map
+    # keys. v2.5.0 (goconst 1.8.2) did not. Keep that scope on this branch.
+    goconst:
+      exclude-types:
+        - Call
+        - CompositeLit
+      ignore-map-keys: true
     revive:
       severity: warning
       rules:

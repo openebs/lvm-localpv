@@ -2,6 +2,7 @@
 let
   sources = import ./nix/sources.nix;
   pkgs = import sources.nixpkgs { };
+  goPkgs = import sources."nixpkgs-go" { };
 in
 {
   nix.nixPath = [
@@ -98,6 +99,6 @@ in
       cd /lvm
     '';
 
-    systemPackages = with pkgs; [ vim docker-client k9s e2fsprogs go_1_24 ] ++ [ thin-provisioning-tools lvm2_dmeventd ];
+    systemPackages = with pkgs; [ vim docker-client k9s e2fsprogs ] ++ [ goPkgs.go_1_26 thin-provisioning-tools lvm2_dmeventd ];
   };
 }
