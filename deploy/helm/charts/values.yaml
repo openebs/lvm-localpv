@@ -95,7 +95,7 @@ lvmNode:
   nodeSelector: {}
   tolerations: []
   securityContext: {}
-  labels: {}
+  extraLabels: {}
   # extraVolumes are appended to the volumes of the node daemonset pods
   # extraVolumeMounts are added to every container of the node daemonset
   # for example, to mount a custom configmap:
@@ -213,6 +213,7 @@ lvmController:
   #       readOnly: true
   extraVolumes: []
   extraVolumeMounts: []
+  extraLabels: {}
   priorityClass:
     create: true
     name: lvm-localpv-csi-controller-critical
