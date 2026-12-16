@@ -183,6 +183,9 @@ spec:
             - "--kube-api-qps={{ .Values.lvmController.kubeClientRateLimiter.qps }}"
             - "--kube-api-burst={{ .Values.lvmController.kubeClientRateLimiter.burst }}"
             - "--snapshot-ready-timeout={{ .Values.lvmController.snapshotReadyTimeout }}"
+            {{- if eq (include "lvmlocalpv.lvmPlugin.fipsEnabled" .) "true" }}
+            - "--supports-fips=true"
+            {{- end }}
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/csi/sockets/pluginproxy/
