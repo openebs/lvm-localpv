@@ -76,6 +76,9 @@ spec:
             - "--nodeid=$(OPENEBS_NODE_ID)"
             - "--endpoint=$(OPENEBS_CSI_ENDPOINT)"
             - "--plugin=$(OPENEBS_NODE_DRIVER)"
+            {{- if eq (include "lvmlocalpv.lvmPlugin.fipsEnabled" .) "true" }}
+            - "--enable-fips=true"
+            {{- end }}
             - "--kube-api-qps={{ .Values.lvmNode.kubeClientRateLimiter.qps }}"
             - "--kube-api-burst={{ .Values.lvmNode.kubeClientRateLimiter.burst }}"
             {{- if .Values.lvmPlugin.ioLimits.enabled }}
