@@ -500,15 +500,14 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 	}
 
 	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin {
-		// lvremove would take the snapshots with it, without zeroing their extents
-		snapshots, err := hasSnapshots(vol)
-		if err != nil {
+		if err = refuseIfSnapshots(vol); err != nil {
 			return err
 		}
-		if snapshots {
-			return fmt.Errorf("lvm: volume %s has snapshots, delete them before the volume so that they are zeroed", volume)
-		}
 		if err = zeroDevice(GetVolumeDevPath(vol)); err != nil {
+			return err
+		}
+		// zeroing can take long, a snapshot taken meanwhile holds the old blocks
+		if err = refuseIfSnapshots(vol); err != nil {
 			return err
 		}
 	}
@@ -1718,14 +1717,29 @@ func hasSnapshots(vol *apis.LVMVolume) (bool, error) {
 	return strings.TrimSpace(string(out)) != "", nil
 }
 
+// refuseIfSnapshots returns an error while the lvm volume has snapshots:
+// lvremove would take them with it, without zeroing their extents
+func refuseIfSnapshots(vol *apis.LVMVolume) error {
+	snapshots, err := hasSnapshots(vol)
+	if err != nil {
+		return err
+	}
+	if snapshots {
+		return fmt.Errorf("lvm: volume %s/%s has snapshots, delete them before the volume so that they are zeroed",
+			vol.Spec.VolGroup, vol.Name)
+	}
+	return nil
+}
+
 // zeroDevice zeroes every block of the device, so that a volume created
 // later on the same extents can't read its data
 func zeroDevice(devicePath string) error {
 	// -z    zero-fill rather than discard; the kernel falls back to writing
 	//       zeroes when the device has no fast way to do it
-	// -f    don't stop at a leftover signature, the device is about to be removed
-	// Command: blkdiscard -f -z /dev/mapper/lvmvg-volume1
-	output, err := exec.Command(BlockDiscardCommand, "-f", "-z", devicePath).CombinedOutput()
+	// no -f, so that blkdiscard opens the device exclusively and fails when
+	// it is still in use
+	// Command: blkdiscard -z /dev/mapper/lvmvg-volume1
+	output, err := exec.Command(BlockDiscardCommand, "-z", devicePath).CombinedOutput()
 	if err != nil {
 		return errors.Wrapf(
 			err,
