@@ -72,3 +72,16 @@ volumeDevices:
   - devicePath: /dev/xvda
   name: storage
 ```
+
+## Data of deleted volumes
+
+When a volume is deleted, the driver removes the filesystem signatures with `wipefs` and then removes the logical volume. It does not overwrite or discard the data blocks. A new thick volume can get the extents of a deleted volume, with the old content still on them.
+
+With `volumeMode: Filesystem` the application sees a new, empty filesystem. With `volumeMode: Block` the application gets the device itself and can read whatever the previous volume left on those extents. The previous volume may have belonged to another namespace.
+
+Keep this in mind when a volume group is used by tenants that do not trust each other. Options to avoid it:
+
+- Use thin provisioned volumes, see [thin provisioning](thin_provision.md). LVM zeroes the blocks of a thin pool when they are first provisioned, unless zeroing is turned off for the pool.
+- Give each tenant its own volume group and StorageClass.
+- Encrypt the data, in the application or on the device, so that leftover blocks are not readable.
+- Do not allow `volumeMode: Block` claims for tenants that do not need them, for example with an admission policy.
