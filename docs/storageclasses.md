@@ -305,6 +305,8 @@ LocalPV-LVM storageclass supports various parameters for different use cases. Fo
 
   The parameter applies to the volumes created after it is set. It can't be combined with `thinProvision: "yes"`, a thin volume gives its blocks back to the thin pool.
 
+  A snapshot of a thick volume keeps the old blocks of the volume on its own extents, so a snapshot takes the wipeOnDelete value of its volume and is cleared in the same way when it is deleted. With `zero`, delete the snapshots of a volume before the volume. The driver does not remove the volume while it has snapshots, because they would be removed with it without being zeroed.
+
 - #### formatOptions (Optional)
 
   To add extra format options for filesystem volumes, use formatOptions parameter in storage class. It will use the options while formatting the volume with the your chosen filesystem.

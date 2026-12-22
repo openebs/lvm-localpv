@@ -64,11 +64,12 @@ const (
 	VGCreate = "vgcreate"
 	VGList   = "vgs"
 
-	LVCreate = "lvcreate"
-	LVRemove = "lvremove"
-	LVExtend = "lvextend"
-	LVChange = "lvchange"
-	LVList   = "lvs"
+	LVCreate  = "lvcreate"
+	LVRemove  = "lvremove"
+	LVExtend  = "lvextend"
+	LVChange  = "lvchange"
+	LVConvert = "lvconvert"
+	LVList    = "lvs"
 
 	PVList = "pvs"
 	PVScan = "pvscan"
@@ -499,7 +500,15 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 	}
 
 	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin {
-		if err = zeroVolume(vol); err != nil {
+		// lvremove would take the snapshots with it, without zeroing their extents
+		snapshots, err := hasSnapshots(vol)
+		if err != nil {
+			return err
+		}
+		if snapshots {
+			return fmt.Errorf("lvm: volume %s has snapshots, delete them before the volume so that they are zeroed", volume)
+		}
+		if err = zeroDevice(GetVolumeDevPath(vol)); err != nil {
 			return err
 		}
 	}
@@ -981,7 +990,11 @@ func buildLVMSnapDestroyArgs(snap *apis.LVMSnapshot) []string {
 
 	dev := DevPath + snap.Spec.VolGroup + "/" + getLVMSnapName(snap.Name)
 
-	LVMSnapArg = append(LVMSnapArg, "-y", dev)
+	LVMSnapArg = append(LVMSnapArg, "-y")
+	if snap.Spec.WipeOnDelete == apis.WipeOnDeleteDiscard {
+		LVMSnapArg = append(LVMSnapArg, "--config", "devices/issue_discards=1")
+	}
+	LVMSnapArg = append(LVMSnapArg, dev)
 
 	return LVMSnapArg
 }
@@ -1021,6 +1034,13 @@ func DestroySnapshot(snap *apis.LVMSnapshot) error {
 		return nil
 	}
 
+	if snap.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !snap.Spec.ThinProvision {
+		if err = zeroSnapshot(snap); err != nil {
+			klog.Errorf("lvm: could not zero snapshot %s: %v", snapVolume, err)
+			return err
+		}
+	}
+
 	args := buildLVMSnapDestroyArgs(snap)
 	out, _, err := RunCommandSplit(LVRemove, args...)
 
@@ -1032,6 +1052,31 @@ func DestroySnapshot(snap *apis.LVMSnapshot) error {
 	klog.Infof("removed snapshot %s", snapVolume)
 	return nil
 
+}
+
+// zeroSnapshot zeroes the extents of a thick snapshot. They hold the blocks
+// that the source volume had when the snapshot was taken, and writes to the
+// snapshot device don't reach all of them, so the snapshot is first split
+// from its origin into a plain volume. A retry finds it already split.
+func zeroSnapshot(snap *apis.LVMSnapshot) error {
+	vg, name := snap.Spec.VolGroup, getLVMSnapName(snap.Name)
+	lv := vg + "/" + name
+
+	selector := fmt.Sprintf("vg_name=%q && lv_name=%q", vg, name)
+	origin, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "origin", "-S", selector)
+	if err != nil {
+		return newExecError(stderr, err)
+	}
+	if strings.TrimSpace(string(origin)) != "" {
+		if _, stderr, err := RunCommandSplit(LVConvert, "-y", "--splitsnapshot", lv); err != nil {
+			return newExecError(stderr, err)
+		}
+	}
+	// the snapshot was created read-only
+	if _, stderr, err := RunCommandSplit(LVChange, "-y", "-ay", "--permission", "rw", lv); err != nil {
+		return newExecError(stderr, err)
+	}
+	return zeroDevice(DevPath + lv)
 }
 
 // getSnapName is used to remove the snapshot prefix from the snapname. since names starting
@@ -1663,15 +1708,24 @@ func removeVolumeFilesystem(lvmVolume *apis.LVMVolume) error {
 	return nil
 }
 
-// zeroVolume zeroes every block of the lvm volume, so that a volume created
-// later on the same extents can't read its data
-func zeroVolume(lvmVolume *apis.LVMVolume) error {
-	devicePath := GetVolumeDevPath(lvmVolume)
+// hasSnapshots tells whether the lvm volume is the origin of any snapshot
+func hasSnapshots(vol *apis.LVMVolume) (bool, error) {
+	selector := fmt.Sprintf("vg_name=%q && origin=%q", vol.Spec.VolGroup, vol.Name)
+	out, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "lv_name", "-S", selector)
+	if err != nil {
+		return false, newExecError(stderr, err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
 
+// zeroDevice zeroes every block of the device, so that a volume created
+// later on the same extents can't read its data
+func zeroDevice(devicePath string) error {
 	// -z    zero-fill rather than discard; the kernel falls back to writing
 	//       zeroes when the device has no fast way to do it
-	// Command: blkdiscard -z /dev/lvmvg/volume1
-	output, err := exec.Command(BlockDiscardCommand, "-z", devicePath).CombinedOutput()
+	// -f    don't stop at a leftover signature, the device is about to be removed
+	// Command: blkdiscard -f -z /dev/mapper/lvmvg-volume1
+	output, err := exec.Command(BlockDiscardCommand, "-f", "-z", devicePath).CombinedOutput()
 	if err != nil {
 		return errors.Wrapf(
 			err,
@@ -1680,7 +1734,7 @@ func zeroVolume(lvmVolume *apis.LVMVolume) error {
 			string(output),
 		)
 	}
-	klog.Infof("lvm: zeroed volume %s before its deletion", devicePath)
+	klog.Infof("lvm: zeroed %s before its deletion", devicePath)
 	return nil
 }
 

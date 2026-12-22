@@ -859,6 +859,7 @@ func provisionLVMSnapshot(req *csi.CreateSnapshotRequest) error {
 		WithLabels(labels).
 		WithOwnerNode(vol.Spec.OwnerNodeID).
 		WithVolGroup(vol.Spec.VolGroup).
+		WithWipeOnDelete(vol.Spec.WipeOnDelete).
 		Build()
 
 	if err != nil {

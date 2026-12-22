@@ -124,6 +124,12 @@ func (b *Builder) WithSnapSize(capacity string) *Builder {
 	return b
 }
 
+// WithWipeOnDelete sets how the extents of the snapshot are cleared when it is deleted
+func (b *Builder) WithWipeOnDelete(wipeOnDelete string) *Builder {
+	b.snap.Object.Spec.WipeOnDelete = wipeOnDelete
+	return b
+}
+
 // WithOwnerNode sets owner node for the LVMVolume where the snapshot should be provisioned
 func (b *Builder) WithOwnerNode(host string) *Builder {
 	b.snap.Object.Spec.OwnerNodeID = host

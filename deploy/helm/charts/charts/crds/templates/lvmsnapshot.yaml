@@ -64,6 +64,16 @@ spec:
                 description: VolGroup specifies the name of the volume group where
                   the snapshot has been created.
                 type: string
+              wipeOnDelete:
+                description: |-
+                  WipeOnDelete is the wipeOnDelete setting of the source volume. A thick
+                  snapshot holds the old blocks of its source volume, so its own extents
+                  are cleared in the same way when the snapshot is deleted.
+                enum:
+                - none
+                - discard
+                - zero
+                type: string
             required:
             - ownerNodeID
             - volGroup

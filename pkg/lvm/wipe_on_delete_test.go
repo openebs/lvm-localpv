@@ -49,3 +49,29 @@ func TestBuildLVMDestroyArgs_WipeOnDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildLVMSnapDestroyArgs_WipeOnDelete(t *testing.T) {
+	tests := []struct {
+		wipeOnDelete string
+		want         []string
+	}{
+		{wipeOnDelete: "", want: []string{"-y", "/dev/lvmvg/snap-1"}},
+		// zeroing is a separate step before lvremove
+		{wipeOnDelete: apis.WipeOnDeleteZero, want: []string{"-y", "/dev/lvmvg/snap-1"}},
+		{
+			wipeOnDelete: apis.WipeOnDeleteDiscard,
+			want:         []string{"-y", "--config", "devices/issue_discards=1", "/dev/lvmvg/snap-1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.wipeOnDelete, func(t *testing.T) {
+			snap := &apis.LVMSnapshot{}
+			snap.Name = "snapshot-snap-1"
+			snap.Spec.VolGroup = "lvmvg"
+			snap.Spec.WipeOnDelete = tt.wipeOnDelete
+			if got := buildLVMSnapDestroyArgs(snap); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("buildLVMSnapDestroyArgs() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
