@@ -408,6 +408,7 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 		WithShared(params.Shared).
 		WithThinProvision(params.ThinProvision).
 		WithThinPoolName(thinPoolName).
+		WithWipeOnDelete(params.WipeOnDelete).
 		WithQoS(QoSParamsCreateVolume(qos)).
 		Build()
 

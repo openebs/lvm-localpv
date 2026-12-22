@@ -133,6 +133,13 @@ Following matrix shows standard storageclass parameters for lvm-localpv
   </tr>
 
   <tr>
+    <td> <a href="#wipeondelete-optional"> wipeOnDelete </td>
+    <td> none, discard, zero </td>
+    <td> Supported </td>
+    <td> Pending </td>
+  </tr>
+
+  <tr>
     <td> <a href="#formatoptions-optional"> formatOptions </td>
     <td> yes </td>
     <td> Supported </td>
@@ -275,6 +282,28 @@ LocalPV-LVM storageclass supports various parameters for different use cases. Fo
   ```sh
   $ modprobe dm_thin_pool
   ```
+
+- #### wipeOnDelete (Optional)
+
+  A thick volume keeps its data blocks when it is deleted, and a volume created later on the same extents can read them through a `volumeMode: Block` claim. Use the wipeOnDelete parameter to clear a thick volume when it is deleted. Its allowed values are:
+
+  - `none`: the default, the blocks are not cleared.
+  - `discard`: `lvremove` discards the blocks of the volume. This is fast, but it clears the data only on devices that return zeroes after a discard. Check that for your devices before you rely on it.
+  - `zero`: the driver zeroes the volume with `blkdiscard -z` before it removes it. This works on every device, and it takes as long as writing the whole volume on devices that have no fast way to write zeroes.
+
+  ```yaml
+  apiVersion: storage.k8s.io/v1
+  kind: StorageClass
+  metadata:
+    name: openebs-lvm
+  provisioner: local.csi.openebs.io
+  parameters:
+    storage: "lvm"
+    volgroup: "lvmvg"
+    wipeOnDelete: "zero"      ## Parameter that clears the volume when it is deleted
+  ```
+
+  The parameter applies to the volumes created after it is set. It can't be combined with `thinProvision: "yes"`, a thin volume gives its blocks back to the thin pool.
 
 - #### formatOptions (Optional)
 

@@ -322,3 +322,45 @@ func TestQosParamsConflict(t *testing.T) {
 		})
 	}
 }
+
+func TestNewVolumeParams_WipeOnDelete(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      map[string]string
+		want    string
+		wantErr bool
+	}{
+		{name: "not set", in: map[string]string{"volgroup": "lvmvg"}, want: ""},
+		{name: "none", in: map[string]string{"volgroup": "lvmvg", "wipeOnDelete": "none"}, want: "none"},
+		{name: "discard", in: map[string]string{"volgroup": "lvmvg", "wipeOnDelete": "discard"}, want: "discard"},
+		{name: "zero", in: map[string]string{"volgroup": "lvmvg", "WipeOnDelete": "zero"}, want: "zero"},
+		{name: "unknown value", in: map[string]string{"volgroup": "lvmvg", "wipeOnDelete": "shred"}, wantErr: true},
+		{
+			name:    "discard on a thin volume",
+			in:      map[string]string{"volgroup": "lvmvg", "thinProvision": "yes", "wipeOnDelete": "discard"},
+			wantErr: true,
+		},
+		{
+			name: "none on a thin volume",
+			in:   map[string]string{"volgroup": "lvmvg", "thinProvision": "yes", "wipeOnDelete": "none"},
+			want: "none",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			params, err := NewVolumeParams(tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got params %#v", params)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if params.WipeOnDelete != tt.want {
+				t.Fatalf("WipeOnDelete = %q, want %q", params.WipeOnDelete, tt.want)
+			}
+		})
+	}
+}

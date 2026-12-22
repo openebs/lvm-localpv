@@ -45,6 +45,9 @@ type VolumeParams struct {
 	// ThinPoolName is the existing thin pool to create thin volumes on.
 	// Defaults to "<vg>_thinpool" when empty.
 	ThinPoolName string
+	// WipeOnDelete selects how a thick volume is cleared on delete,
+	// one of "none" (default), "discard" or "zero".
+	WipeOnDelete string
 	// extra optional metadata passed by external provisioner
 	// if enabled. See --extra-create-metadata flag for more details.
 	// https://github.com/kubernetes-csi/external-provisioner#recommended-optional-arguments
@@ -128,6 +131,7 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 		"shared":        &params.Shared,
 		"thinprovision": &params.ThinProvision,
 		"thinpoolname":  &params.ThinPoolName,
+		"wipeondelete":  &params.WipeOnDelete,
 	}
 	for key, param := range stringParams {
 		value, ok := m[key]
@@ -139,6 +143,16 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 
 	if params.ThinPoolName != "" && params.ThinProvision != "yes" {
 		return nil, fmt.Errorf("thinPoolName %q requires thinProvision to be \"yes\"", params.ThinPoolName)
+	}
+
+	switch params.WipeOnDelete {
+	case "", apis.WipeOnDeleteNone, apis.WipeOnDeleteDiscard, apis.WipeOnDeleteZero:
+	default:
+		return nil, fmt.Errorf("invalid wipeOnDelete %q: must be \"none\", \"discard\" or \"zero\"", params.WipeOnDelete)
+	}
+	// a thin volume returns its blocks to the thin pool, there is no extent of its own to clear
+	if wipes := params.WipeOnDelete; wipes != "" && wipes != apis.WipeOnDeleteNone && params.ThinProvision == "yes" {
+		return nil, fmt.Errorf("wipeOnDelete %q can't be set when thinProvision is \"yes\"", params.WipeOnDelete)
 	}
 
 	params.PVCName = m["csi.storage.k8s.io/pvc/name"]

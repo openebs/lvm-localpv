@@ -49,6 +49,8 @@ const (
 
 	// BlockCleanerCommand is the command used to clean filesystem on the device
 	BlockCleanerCommand = "wipefs"
+	// BlockDiscardCommand is the command used to zero the device on delete
+	BlockDiscardCommand = "blkdiscard"
 	// Block ID
 	BlockIdCommand = "blkid"
 	// btrfs tune command to change UUID
@@ -317,7 +319,12 @@ func buildLVMDestroyArgs(vol *apis.LVMVolume) []string {
 
 	dev := GetVolumeDevPath(vol)
 
-	LVMVolArg = append(LVMVolArg, "-y", dev)
+	LVMVolArg = append(LVMVolArg, "-y")
+	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteDiscard {
+		// the image carries its own lvm config, so the host's issue_discards never applies here
+		LVMVolArg = append(LVMVolArg, "--config", "devices/issue_discards=1")
+	}
+	LVMVolArg = append(LVMVolArg, dev)
 
 	return LVMVolArg
 }
@@ -489,6 +496,12 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 	err = removeVolumeFilesystem(vol)
 	if err != nil {
 		return err
+	}
+
+	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin {
+		if err = zeroVolume(vol); err != nil {
+			return err
+		}
 	}
 
 	args := buildLVMDestroyArgs(vol)
@@ -1647,6 +1660,27 @@ func removeVolumeFilesystem(lvmVolume *apis.LVMVolume) error {
 		)
 	}
 	klog.V(4).Infof("Successfully wiped filesystem on device path: %s", devicePath)
+	return nil
+}
+
+// zeroVolume zeroes every block of the lvm volume, so that a volume created
+// later on the same extents can't read its data
+func zeroVolume(lvmVolume *apis.LVMVolume) error {
+	devicePath := GetVolumeDevPath(lvmVolume)
+
+	// -z    zero-fill rather than discard; the kernel falls back to writing
+	//       zeroes when the device has no fast way to do it
+	// Command: blkdiscard -z /dev/lvmvg/volume1
+	output, err := exec.Command(BlockDiscardCommand, "-z", devicePath).CombinedOutput()
+	if err != nil {
+		return errors.Wrapf(
+			err,
+			"failed to zero device path: %s resp: %s",
+			devicePath,
+			string(output),
+		)
+	}
+	klog.Infof("lvm: zeroed volume %s before its deletion", devicePath)
 	return nil
 }
 
