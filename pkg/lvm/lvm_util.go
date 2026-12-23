@@ -82,6 +82,9 @@ const (
 	optUnits        = "--units"
 
 	reportFormatJSON = "json"
+
+	// lvs and vgs report value for a read-write volume or group
+	permWriteable = "writeable"
 	// ThinPoolKeepTag is the LVM tag which, when set on the
 	// <vg>_thinpool LV, prevents the driver from garbage collecting the pool
 	// once its last thin volume is removed.
@@ -92,12 +95,12 @@ const (
 
 var (
 	Enums = map[string][]string{
-		"lv_permissions":       {"unknown", "writeable", "read-only", "read-only-override"},
+		"lv_permissions":       {"unknown", permWriteable, "read-only", "read-only-override"},
 		"lv_when_full":         {"error", "queue"},
 		"raid_sync_action":     {"idle", "frozen", "resync", "recover", "check", "repair"},
 		"lv_health_status":     {"", "partial", "refresh needed", "mismatches exist"},
 		"vg_allocation_policy": {"normal", "contiguous", "cling", "anywhere", "inherited"},
-		"vg_permissions":       {"writeable", "read-only"},
+		"vg_permissions":       {permWriteable, "read-only"},
 	}
 )
 
@@ -1093,7 +1096,7 @@ func zeroSnapshot(snap *apis.LVMSnapshot) error {
 // already set, which a retry after a failed zeroing would hit.
 func buildSnapWritableArgs(lv, permissions string) []string {
 	args := []string{"-y", "-ay"}
-	if permissions != "writeable" {
+	if permissions != permWriteable {
 		args = append(args, "--permission", "rw")
 	}
 	return append(args, lv)
