@@ -341,6 +341,11 @@ func TestNewVolumeParams_WipeOnDelete(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "zero on a thin volume with padded value",
+			in:      map[string]string{"volgroup": "lvmvg", "thinProvision": " yes ", "wipeOnDelete": "zero"},
+			wantErr: true,
+		},
+		{
 			name: "none on a thin volume",
 			in:   map[string]string{"volgroup": "lvmvg", "thinProvision": "yes", "wipeOnDelete": "none"},
 			want: "none",

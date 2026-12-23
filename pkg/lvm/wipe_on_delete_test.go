@@ -75,3 +75,21 @@ func TestBuildLVMSnapDestroyArgs_WipeOnDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildSnapWritableArgs(t *testing.T) {
+	tests := []struct {
+		permissions string
+		want        []string
+	}{
+		{permissions: "read-only", want: []string{"-y", "-ay", "--permission", "rw", "lvmvg/snap-1"}},
+		// lvchange fails on a permission that is already set
+		{permissions: "writeable", want: []string{"-y", "-ay", "lvmvg/snap-1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.permissions, func(t *testing.T) {
+			if got := buildSnapWritableArgs("lvmvg/snap-1", tt.permissions); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("buildSnapWritableArgs() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

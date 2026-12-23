@@ -151,7 +151,7 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 		return nil, fmt.Errorf("invalid wipeOnDelete %q: must be \"none\", \"discard\" or \"zero\"", params.WipeOnDelete)
 	}
 	// a thin volume returns its blocks to the thin pool, there is no extent of its own to clear
-	if wipes := params.WipeOnDelete; wipes != "" && wipes != apis.WipeOnDeleteNone && params.ThinProvision == "yes" {
+	if wipes := params.WipeOnDelete; wipes != "" && wipes != apis.WipeOnDeleteNone && strings.TrimSpace(params.ThinProvision) == "yes" {
 		return nil, fmt.Errorf("wipeOnDelete %q can't be set when thinProvision is \"yes\"", params.WipeOnDelete)
 	}
 

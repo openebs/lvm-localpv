@@ -494,15 +494,20 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 		return nil
 	}
 
+	zeroes := vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin
+	// checked before the first write, a write to the origin fills the snapshot
+	if zeroes {
+		if err = refuseIfSnapshots(vol); err != nil {
+			return err
+		}
+	}
+
 	err = removeVolumeFilesystem(vol)
 	if err != nil {
 		return err
 	}
 
-	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin {
-		if err = refuseIfSnapshots(vol); err != nil {
-			return err
-		}
+	if zeroes {
 		if err = zeroDevice(GetVolumeDevPath(vol)); err != nil {
 			return err
 		}
@@ -1062,20 +1067,35 @@ func zeroSnapshot(snap *apis.LVMSnapshot) error {
 	lv := vg + "/" + name
 
 	selector := fmt.Sprintf("vg_name=%q && lv_name=%q", vg, name)
-	origin, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "origin", "-S", selector)
+	report, stderr, err := RunCommandSplit(LVList, "--noheadings", "--separator", "|",
+		"-o", "origin,lv_permissions", "-S", selector)
 	if err != nil {
 		return newExecError(stderr, err)
 	}
-	if strings.TrimSpace(string(origin)) != "" {
+	origin, permissions, found := strings.Cut(strings.TrimSpace(string(report)), "|")
+	if !found {
+		return fmt.Errorf("lvm: unexpected lvs output for snapshot %s: %q", lv, report)
+	}
+	if origin != "" {
 		if _, stderr, err := RunCommandSplit(LVConvert, "-y", "--splitsnapshot", lv); err != nil {
 			return newExecError(stderr, err)
 		}
 	}
-	// the snapshot was created read-only
-	if _, stderr, err := RunCommandSplit(LVChange, "-y", "-ay", "--permission", "rw", lv); err != nil {
+	if _, stderr, err := RunCommandSplit(LVChange, buildSnapWritableArgs(lv, permissions)...); err != nil {
 		return newExecError(stderr, err)
 	}
 	return zeroDevice(DevPath + lv)
+}
+
+// buildSnapWritableArgs activates the split snapshot and makes it writable.
+// The snapshot was created read-only. lvchange fails on a permission that is
+// already set, which a retry after a failed zeroing would hit.
+func buildSnapWritableArgs(lv, permissions string) []string {
+	args := []string{"-y", "-ay"}
+	if permissions != "writeable" {
+		args = append(args, "--permission", "rw")
+	}
+	return append(args, lv)
 }
 
 // getSnapName is used to remove the snapshot prefix from the snapname. since names starting
