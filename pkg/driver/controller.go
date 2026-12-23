@@ -1449,6 +1449,10 @@ func (cs *controller) ControllerModifyVolume(
 		return nil, status.Error(codes.InvalidArgument, "volume_id is empty")
 	}
 
+	// CreateSnapshot copies wipeOnDelete from the volume under the same lock
+	unlock := cs.volumeLock.LockVolume(volID)
+	defer unlock()
+
 	vol, err := volbuilder.NewKubeclient().
 		WithNamespace(lvm.LvmNamespace).
 		Get(volID, metav1.GetOptions{})
@@ -1477,10 +1481,6 @@ func (cs *controller) ControllerModifyVolume(
 		if err := validateWipeOnDelete(wipeOnDelete, vol.Spec.ThinProvision); err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		// a snapshot holds old blocks of the volume and is cleared in the same way
-		if err := setSnapshotsWipeOnDelete(volID, wipeOnDelete); err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to update lvmsnapshots of volume %s: %v", volID, err)
-		}
 		if vol.Spec.WipeOnDelete != wipeOnDelete {
 			vol.Spec.WipeOnDelete = wipeOnDelete
 			changed = true
@@ -1489,13 +1489,18 @@ func (cs *controller) ControllerModifyVolume(
 
 	if !changed {
 		klog.Infof("ModifyVolume: nothing to change for volume %v, skipping update", vol)
-		return &csi.ControllerModifyVolumeResponse{}, nil
-	}
-
-	if _, err := volbuilder.NewKubeclient().
+	} else if _, err := volbuilder.NewKubeclient().
 		WithNamespace(lvm.LvmNamespace).
 		Update(vol); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to update lvmvolume %s: %v", volID, err)
+	}
+
+	if wipeOnDeleteSet {
+		// a snapshot holds old blocks of the volume and is cleared in the same way.
+		// This runs on an unchanged volume too, a retry may have snapshots left to update.
+		if err := setSnapshotsWipeOnDelete(volID, wipeOnDelete); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to update lvmsnapshots of volume %s: %v", volID, err)
+		}
 	}
 
 	return &csi.ControllerModifyVolumeResponse{}, nil
