@@ -303,7 +303,19 @@ LocalPV-LVM storageclass supports various parameters for different use cases. Fo
     wipeOnDelete: "zero"      ## Parameter that clears the volume when it is deleted
   ```
 
-  The parameter applies to the volumes created after it is set. It can't be combined with `thinProvision: "yes"`, a thin volume gives its blocks back to the thin pool.
+  The storage class parameter applies to the volumes created after it is set. It can't be combined with `thinProvision: "yes"`, a thin volume gives its blocks back to the thin pool.
+
+  To set or change wipeOnDelete on an existing volume, use a VolumeAttributesClass with the same parameter and set its name in `volumeAttributesClassName` of the claim. The VolumeAttributesClass value overrides the storage class value for that volume.
+
+  ```yaml
+  apiVersion: storage.k8s.io/v1
+  kind: VolumeAttributesClass
+  metadata:
+    name: openebs-lvm-zero
+  driverName: local.csi.openebs.io
+  parameters:
+    wipeOnDelete: "zero"
+  ```
 
   A snapshot of a thick volume keeps the old blocks of the volume on its own extents, so a snapshot takes the wipeOnDelete value of its volume and is cleared in the same way when it is deleted. With `zero`, delete the snapshots of a volume before the volume. The driver does not remove the volume while it has snapshots, because they would be removed with it without being zeroed.
 

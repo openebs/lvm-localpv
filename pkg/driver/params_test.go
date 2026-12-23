@@ -369,3 +369,70 @@ func TestNewVolumeParams_WipeOnDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitWipeOnDelete(t *testing.T) {
+	tests := []struct {
+		name        string
+		in          map[string]string
+		want        string
+		wantPresent bool
+		wantQoS     map[string]string
+	}{
+		{name: "no parameters"},
+		{
+			name:    "qos only",
+			in:      map[string]string{"qosIopsLimit": "100"},
+			wantQoS: map[string]string{"qosIopsLimit": "100"},
+		},
+		{
+			name:        "wipeOnDelete only",
+			in:          map[string]string{"wipeOnDelete": "zero"},
+			want:        "zero",
+			wantPresent: true,
+			wantQoS:     map[string]string{},
+		},
+		{
+			name:        "wipeOnDelete with qos",
+			in:          map[string]string{"wipeOnDelete": "discard", "qosIopsLimit": "100"},
+			want:        "discard",
+			wantPresent: true,
+			wantQoS:     map[string]string{"qosIopsLimit": "100"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, present, qos := splitWipeOnDelete(tt.in)
+			if got != tt.want || present != tt.wantPresent {
+				t.Fatalf("splitWipeOnDelete() = %q, %v, want %q, %v", got, present, tt.want, tt.wantPresent)
+			}
+			if len(qos) != len(tt.wantQoS) || (len(qos) > 0 && !reflect.DeepEqual(qos, tt.wantQoS)) {
+				t.Fatalf("splitWipeOnDelete() qos = %v, want %v", qos, tt.wantQoS)
+			}
+		})
+	}
+}
+
+func TestValidateWipeOnDelete(t *testing.T) {
+	tests := []struct {
+		wipeOnDelete  string
+		thinProvision string
+		wantErr       bool
+	}{
+		{wipeOnDelete: "none"},
+		{wipeOnDelete: "none", thinProvision: "yes"},
+		{wipeOnDelete: "discard"},
+		{wipeOnDelete: "zero", thinProvision: "no"},
+		{wipeOnDelete: "zero", thinProvision: "yes", wantErr: true},
+		{wipeOnDelete: "discard", thinProvision: " yes ", wantErr: true},
+		// a VolumeAttributesClass has to name a value
+		{wipeOnDelete: "", wantErr: true},
+		{wipeOnDelete: "shred", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.wipeOnDelete+"/"+tt.thinProvision, func(t *testing.T) {
+			if err := validateWipeOnDelete(tt.wipeOnDelete, tt.thinProvision); (err != nil) != tt.wantErr {
+				t.Fatalf("validateWipeOnDelete() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

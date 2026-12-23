@@ -19,6 +19,7 @@ package lvm
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
 )
@@ -91,5 +92,31 @@ func TestBuildSnapWritableArgs(t *testing.T) {
 				t.Fatalf("buildSnapWritableArgs() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestKeyedMutex(t *testing.T) {
+	locks := keyedMutex{held: map[string]*keyedMutexEntry{}}
+
+	unlock := locks.lock("lvmvg/pvc-1")
+	// another origin is not blocked
+	locks.lock("lvmvg/pvc-2")()
+
+	acquired := make(chan struct{})
+	go func() {
+		defer locks.lock("lvmvg/pvc-1")()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		t.Fatal("second lock on the same origin did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	unlock()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("lock was not released")
 	}
 }

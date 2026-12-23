@@ -145,14 +145,10 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 		return nil, fmt.Errorf("thinPoolName %q requires thinProvision to be \"yes\"", params.ThinPoolName)
 	}
 
-	switch params.WipeOnDelete {
-	case "", apis.WipeOnDeleteNone, apis.WipeOnDeleteDiscard, apis.WipeOnDeleteZero:
-	default:
-		return nil, fmt.Errorf("invalid wipeOnDelete %q: must be \"none\", \"discard\" or \"zero\"", params.WipeOnDelete)
-	}
-	// a thin volume returns its blocks to the thin pool, there is no extent of its own to clear
-	if wipes := params.WipeOnDelete; wipes != "" && wipes != apis.WipeOnDeleteNone && strings.TrimSpace(params.ThinProvision) == "yes" {
-		return nil, fmt.Errorf("wipeOnDelete %q can't be set when thinProvision is \"yes\"", params.WipeOnDelete)
+	if params.WipeOnDelete != "" {
+		if err := validateWipeOnDelete(params.WipeOnDelete, params.ThinProvision); err != nil {
+			return nil, err
+		}
 	}
 
 	params.PVCName = m["csi.storage.k8s.io/pvc/name"]
@@ -199,6 +195,41 @@ func NewSnapshotParams(m map[string]string) (*SnapshotParams, error) {
 	}
 
 	return params, nil
+}
+
+// wipeOnDeleteVACKey is the VolumeAttributesClass parameter that sets
+// wipeOnDelete on a volume. It overrides the storage class value.
+const wipeOnDeleteVACKey = "wipeOnDelete"
+
+func validateWipeOnDelete(wipeOnDelete, thinProvision string) error {
+	switch wipeOnDelete {
+	case apis.WipeOnDeleteNone:
+		return nil
+	case apis.WipeOnDeleteDiscard, apis.WipeOnDeleteZero:
+	default:
+		return fmt.Errorf("invalid wipeOnDelete %q: must be \"none\", \"discard\" or \"zero\"", wipeOnDelete)
+	}
+	// a thin volume returns its blocks to the thin pool, there is no extent of its own to clear
+	if strings.TrimSpace(thinProvision) == "yes" {
+		return fmt.Errorf("wipeOnDelete %q can't be set when thinProvision is \"yes\"", wipeOnDelete)
+	}
+	return nil
+}
+
+// splitWipeOnDelete takes wipeOnDelete out of the VolumeAttributesClass
+// parameters. The remaining parameters are the QoS keys.
+func splitWipeOnDelete(m map[string]string) (wipeOnDelete string, present bool, qos map[string]string) {
+	wipeOnDelete, present = m[wipeOnDeleteVACKey]
+	if !present {
+		return "", false, m
+	}
+	qos = make(map[string]string, len(m)-1)
+	for key, value := range m {
+		if key != wipeOnDeleteVACKey {
+			qos[key] = value
+		}
+	}
+	return wipeOnDelete, true, qos
 }
 
 // NewQoSParams parses and validates VAC mutable parameters into qosParams:

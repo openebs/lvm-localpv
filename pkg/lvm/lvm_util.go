@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/creack/pty"
@@ -495,8 +496,10 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 	}
 
 	zeroes := vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin
-	// checked before the first write, a write to the origin fills the snapshot
 	if zeroes {
+		// no snapshot of the volume is created from here until it is removed
+		defer snapshotOrigins.lock(volume)()
+		// checked before the first write, a write to the origin fills the snapshot
 		if err = refuseIfSnapshots(vol); err != nil {
 			return err
 		}
@@ -509,10 +512,6 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 
 	if zeroes {
 		if err = zeroDevice(GetVolumeDevPath(vol)); err != nil {
-			return err
-		}
-		// zeroing can take long, a snapshot taken meanwhile holds the old blocks
-		if err = refuseIfSnapshots(vol); err != nil {
 			return err
 		}
 	}
@@ -1009,6 +1008,8 @@ func CreateSnapshot(snap *apis.LVMSnapshot) error {
 	volume := snap.Labels[LVMVolKey]
 
 	snapVolume := snap.Spec.VolGroup + "/" + getLVMSnapName(snap.Name)
+
+	defer snapshotOrigins.lock(snap.Spec.VolGroup + "/" + volume)()
 
 	args := buildLVMSnapCreateArgs(snap)
 	out, _, err := RunCommandSplit(LVCreate, args...)
@@ -1725,6 +1726,44 @@ func removeVolumeFilesystem(lvmVolume *apis.LVMVolume) error {
 	}
 	klog.V(4).Infof("Successfully wiped filesystem on device path: %s", devicePath)
 	return nil
+}
+
+// snapshotOrigins serializes snapshot creation with the zeroing deletion of
+// the origin volume. A snapshot created while its origin is zeroed would
+// hold old blocks and be removed together with the origin, not zeroed.
+var snapshotOrigins = keyedMutex{held: map[string]*keyedMutexEntry{}}
+
+type keyedMutexEntry struct {
+	mu      sync.Mutex
+	waiters int
+}
+
+type keyedMutex struct {
+	mu   sync.Mutex
+	held map[string]*keyedMutexEntry
+}
+
+// lock blocks until the key is free and returns the function that unlocks it
+func (k *keyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	entry, ok := k.held[key]
+	if !ok {
+		entry = &keyedMutexEntry{}
+		k.held[key] = entry
+	}
+	entry.waiters++
+	k.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		k.mu.Lock()
+		entry.waiters--
+		if entry.waiters == 0 {
+			delete(k.held, key)
+		}
+		k.mu.Unlock()
+	}
 }
 
 // hasSnapshots tells whether the lvm volume is the origin of any snapshot

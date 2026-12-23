@@ -1,1 +1,1 @@
-add wipeOnDelete storage class parameter to discard or zero a thick volume and its snapshots when they are deleted
+add wipeOnDelete storage class and VolumeAttributesClass parameter to discard or zero a thick volume and its snapshots when they are deleted
