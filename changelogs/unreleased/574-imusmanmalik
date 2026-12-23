@@ -1,0 +1,1 @@
+bring the CSI sidecar versions and the VolumeAttributesClass RBAC rule of the plain manifests in line with the Helm chart
