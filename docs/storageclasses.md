@@ -251,7 +251,7 @@ LocalPV-LVM storageclass supports various parameters for different use cases. Fo
 
 - #### thinProvision (Optional)
 
-  For creating thin-provisioned volume, use thinProvision parameter in storage class. It's allowed values are: "yes" and "no". If we don't set thinProvision parameter by default it's value will be `no` and it will work as thick provisioned volumes. More details about thinProvisioned workflow is available [here](../design/lvm/storageclass-parameters/thin_provision.md).
+  For creating thin-provisioned volume, use thinProvision parameter in storage class. It's allowed values are: "yes" and "no". If we don't set thinProvision parameter by default it's value will be `no` and it will work as thick provisioned volumes. More details about thinProvisioned workflow is available [here](../design/lvm/storageclass-parameters/thin_provision.md). Thick volumes are not cleared when they are deleted, see [data of deleted volumes](raw-block-volume.md#data-of-deleted-volumes) before you share a volume group between tenants.
 
   ```yaml
   apiVersion: storage.k8s.io/v1
