@@ -184,6 +184,8 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 		err = lvm.DestroyVolume(vol)
 		if err == nil {
 			err = lvm.RemoveVolFinalizer(vol)
+			// the lv is gone whether or not the finalizer update succeeded
+			lvm.UpdateNodeVGStats()
 		}
 		return err
 	}
@@ -209,7 +211,10 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 	if vol.Spec.VolGroup != "" {
 		err = lvm.CreateVolume(vol)
 		if err == nil {
-			return lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
+			err = lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
+			// the lv exists whether or not the status update succeeded
+			lvm.UpdateNodeVGStats()
+			return err
 		}
 		klog.Infof("lvm volume %v provisioning failed: %v", vol.Name, err)
 		// In case lvm.CreateVolume fails for given volume group,
@@ -236,7 +241,10 @@ func (c *VolController) syncVol(vol *apis.LVMVolume) error {
 				return err
 			}
 			if err = lvm.CreateVolume(vol); err == nil {
-				return lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
+				err = lvm.UpdateVolInfo(vol, lvm.LVMStatusReady)
+				// the lv exists whether or not the status update succeeded
+				lvm.UpdateNodeVGStats()
+				return err
 			}
 		}
 	}

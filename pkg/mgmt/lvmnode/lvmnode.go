@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	runtimenew "k8s.io/apimachinery/pkg/runtime"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serror "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
@@ -34,7 +35,6 @@ import (
 
 	apis "github.com/openebs/lvm-localpv/pkg/apis/openebs.io/lvm/v1alpha1"
 	"github.com/openebs/lvm-localpv/pkg/builder/nodebuilder"
-	"github.com/openebs/lvm-localpv/pkg/equality"
 	"github.com/openebs/lvm-localpv/pkg/lvm"
 )
 
@@ -73,12 +73,11 @@ func (c *NodeController) syncNode(namespace string, name string) error {
 		node = nodeStruct.DeepCopy()
 	}
 
-	vgs, err := c.listLVMVolumeGroup()
-	if err != nil {
-		return err
-	}
-
 	if node == nil { // if it doesn't exists, create lvm node object
+		vgs, err := c.listLVMVolumeGroup()
+		if err != nil {
+			return err
+		}
 		if node, err = nodebuilder.NewBuilder().
 			WithNamespace(namespace).WithName(name).
 			WithVolumeGroups(vgs).
@@ -105,24 +104,20 @@ func (c *NodeController) syncNode(namespace string, name string) error {
 		updateRequired = true
 	}
 
-	// validate if node volume groups are upto date.
-	if !equality.Semantic.DeepEqual(node.VolumeGroups, vgs) {
-		klog.Infof("lvm node controller: node volume groups updated current=%+v, required=%+v",
-			node.VolumeGroups, vgs)
-		node.VolumeGroups = vgs
-		updateRequired = true
+	if updateRequired {
+		klog.Infof("lvm node controller: updating node object with %+v", node)
+		if _, err = nodebuilder.NewKubeclient().WithNamespace(namespace).Update(node); err != nil {
+			return errors.Errorf("update lvm node %s/%s: %v", namespace, name, err)
+		}
+		klog.Infof("lvm node controller: updated node object %s/%s", namespace, name)
 	}
 
-	if !updateRequired {
-		return nil
+	// Volume group usage is written only through lvm.SyncNodeVGStats* so that
+	// it is serialised with the updates triggered by volume operations. The
+	// periodic sync yields to such an update when one is running or pending.
+	if err = lvm.SyncNodeVGStatsIfIdle(); err != nil {
+		return errors.Errorf("sync lvm node %s/%s volume groups: %v", namespace, name, err)
 	}
-
-	klog.Infof("lvm node controller: updating node object with %+v", node)
-	if _, err = nodebuilder.NewKubeclient().WithNamespace(namespace).Update(node); err != nil {
-		return errors.Errorf("update lvm node %s/%s: %v", namespace, name, err)
-	}
-	klog.Infof("lvm node controller: updated node object %s/%s", namespace, name)
-
 	return nil
 }
 
@@ -159,6 +154,15 @@ func (c *NodeController) updateNode(oldObj, newObj interface{}) {
 	newNode, ok := c.getStructuredObject(newObj)
 	if !ok {
 		runtime.HandleError(fmt.Errorf("couldn't get node object %#v", newNode))
+		return
+	}
+
+	// Volume group usage changes are written by lvm.SyncNodeVGStats itself, so
+	// they need no further sync; enqueueing them would only trigger one more
+	// full node scan per update. The periodic poll still reconciles any
+	// external edit of the volume groups.
+	if oldNode, ok := c.getStructuredObject(oldObj); ok &&
+		equality.Semantic.DeepEqual(oldNode.OwnerReferences, newNode.OwnerReferences) {
 		return
 	}
 
