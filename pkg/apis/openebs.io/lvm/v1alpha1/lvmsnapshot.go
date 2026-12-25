@@ -51,6 +51,12 @@ type LVMSnapshotSpec struct {
 
 	// ThinProvision specifies whether the snapshot is thin-provisioned or not.
 	ThinProvision bool `json:"thinProvision,omitempty"`
+
+	// WipeOnDelete is the wipeOnDelete setting of the source volume. A thick
+	// snapshot holds the old blocks of its source volume, so its own extents
+	// are cleared in the same way when the snapshot is deleted.
+	// +kubebuilder:validation:Enum=none;discard;zero
+	WipeOnDelete string `json:"wipeOnDelete,omitempty"`
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

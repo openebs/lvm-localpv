@@ -137,6 +137,18 @@ spec:
                 description: VolGroup specifies the name of the volume group where
                   the volume has been created.
                 type: string
+              wipeOnDelete:
+                description: |-
+                  WipeOnDelete selects how the data blocks of a thick volume are cleared
+                  when the volume is deleted. "discard" makes lvremove discard the blocks,
+                  which only clears them on devices that return zeroes after a discard.
+                  "zero" zeroes the volume before it is removed. If not set or "none",
+                  the blocks keep their content and a later volume can read it.
+                enum:
+                - none
+                - discard
+                - zero
+                type: string
             required:
             - capacity
             - ownerNodeID

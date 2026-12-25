@@ -394,7 +394,15 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 	klog.Infof("scheduling the volume %s/%s on node %s",
 		params.VgPattern.String(), volName, owner)
 
-	qos, err := NewQoSParams(req.GetMutableParameters())
+	wipeOnDelete, wipeOnDeleteSet, qosParameters := splitWipeOnDelete(req.GetMutableParameters())
+	if wipeOnDeleteSet {
+		if err := validateWipeOnDelete(wipeOnDelete, params.ThinProvision); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		params.WipeOnDelete = wipeOnDelete
+	}
+
+	qos, err := NewQoSParams(qosParameters)
 	if err != nil {
 		return nil, err
 	}
@@ -408,6 +416,7 @@ func CreateLVMVolume(ctx context.Context, req *csi.CreateVolumeRequest,
 		WithShared(params.Shared).
 		WithThinProvision(params.ThinProvision).
 		WithThinPoolName(thinPoolName).
+		WithWipeOnDelete(params.WipeOnDelete).
 		WithQoS(QoSParamsCreateVolume(qos)).
 		Build()
 
@@ -858,6 +867,7 @@ func provisionLVMSnapshot(req *csi.CreateSnapshotRequest) error {
 		WithLabels(labels).
 		WithOwnerNode(vol.Spec.OwnerNodeID).
 		WithVolGroup(vol.Spec.VolGroup).
+		WithWipeOnDelete(vol.Spec.WipeOnDelete).
 		Build()
 
 	if err != nil {
@@ -1439,6 +1449,10 @@ func (cs *controller) ControllerModifyVolume(
 		return nil, status.Error(codes.InvalidArgument, "volume_id is empty")
 	}
 
+	// CreateSnapshot copies wipeOnDelete from the volume under the same lock
+	unlock := cs.volumeLock.LockVolume(volID)
+	defer unlock()
+
 	vol, err := volbuilder.NewKubeclient().
 		WithNamespace(lvm.LvmNamespace).
 		Get(volID, metav1.GetOptions{})
@@ -1449,25 +1463,67 @@ func (cs *controller) ControllerModifyVolume(
 		return nil, status.Errorf(codes.Internal, "failed to get lvmvolume %s: %v", volID, err)
 	}
 
+	wipeOnDelete, wipeOnDeleteSet, qosParameters := splitWipeOnDelete(req.GetMutableParameters())
+
 	// get the VAC values and prepare lvmvolume spec io format
-	ioPatch, err := NewQoSParams(req.GetMutableParameters())
+	ioPatch, err := NewQoSParams(qosParameters)
 	if err != nil {
 		return nil, err
 	}
 
 	// apply new io values
 	modify, changed := QoSParamsModifyVolume(ioPatch, vol.Spec.QoS)
-	if !changed {
-		klog.Infof("ModifyVolume: QoS unchanged for volume %v, skipping update", vol)
-		return &csi.ControllerModifyVolumeResponse{}, nil
+	if changed {
+		vol.Spec.QoS = modify
 	}
-	vol.Spec.QoS = modify
 
-	if _, err := volbuilder.NewKubeclient().
+	if wipeOnDeleteSet {
+		if err := validateWipeOnDelete(wipeOnDelete, vol.Spec.ThinProvision); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if vol.Spec.WipeOnDelete != wipeOnDelete {
+			vol.Spec.WipeOnDelete = wipeOnDelete
+			changed = true
+		}
+	}
+
+	if !changed {
+		klog.Infof("ModifyVolume: nothing to change for volume %v, skipping update", vol)
+	} else if _, err := volbuilder.NewKubeclient().
 		WithNamespace(lvm.LvmNamespace).
 		Update(vol); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to update lvmvolume qos %s: %v", volID, err)
+		return nil, status.Errorf(codes.Internal, "failed to update lvmvolume %s: %v", volID, err)
+	}
+
+	if wipeOnDeleteSet {
+		// a snapshot holds old blocks of the volume and is cleared in the same way.
+		// This runs on an unchanged volume too, a retry may have snapshots left to update.
+		if err := setSnapshotsWipeOnDelete(volID, wipeOnDelete); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to update lvmsnapshots of volume %s: %v", volID, err)
+		}
 	}
 
 	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+func setSnapshotsWipeOnDelete(volName, wipeOnDelete string) error {
+	snapshots, err := snapbuilder.NewKubeclient().
+		WithNamespace(lvm.LvmNamespace).
+		List(metav1.ListOptions{LabelSelector: lvm.LVMVolKey + "=" + volName})
+	if err != nil {
+		return err
+	}
+	for i := range snapshots.Items {
+		snap := &snapshots.Items[i]
+		if snap.Spec.WipeOnDelete == wipeOnDelete {
+			continue
+		}
+		snap.Spec.WipeOnDelete = wipeOnDelete
+		if _, err := snapbuilder.NewKubeclient().
+			WithNamespace(lvm.LvmNamespace).
+			Update(snap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
