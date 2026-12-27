@@ -2,3 +2,8 @@ build the lvm-driver image on UBI 9 with FIPS 140-3 validated crypto
 
 OpenSSL only loads the RHEL FIPS provider and the driver is built with the Go
 FIPS 140-3 module; the image also carries the OpenShift certification labels
+
+With `security.fips.enabled`, the chart also passes `--supports-fips=true`, so
+the driver fails to start if it isn't in FIPS mode, e.g. with an older image
+which doesn't support it. `lvm-driver --fips-info` prints its FIPS mode and
+Go Cryptographic Module.
