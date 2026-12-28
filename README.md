@@ -128,6 +128,7 @@ Features
 - [ ] Clone
 - [x] [Volume Resize](docs/resize.md)
 - [x] [Thin Provision](docs/thin_provision.md)
+- [x] [Volume Placement](docs/placement.md)
 - [x] Backup/Restore
 - [x] [FIPS 140-3](docs/fips.md)
 - [ ] Ephemeral inline volume

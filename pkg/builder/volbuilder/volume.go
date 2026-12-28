@@ -231,6 +231,18 @@ func (b *Builder) WithQoS(qos *apis.VolumeQoS) *Builder {
 	return b
 }
 
+// WithPlacement sets the optional group-aware placement info for the volume
+func (b *Builder) WithPlacement(p *apis.PlacementInfo) *Builder {
+	if p == nil {
+		b.volume.Object.Spec.Placement = nil
+		return b
+	}
+	cp := new(apis.PlacementInfo)
+	*cp = *p
+	b.volume.Object.Spec.Placement = cp
+	return b
+}
+
 // Build returns LVMVolume API object
 func (b *Builder) Build() (*apis.LVMVolume, error) {
 	if len(b.errs) > 0 {

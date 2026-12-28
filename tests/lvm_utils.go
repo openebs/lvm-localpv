@@ -347,3 +347,95 @@ func VerifyThinPoolManagedTag(vg string, thinpool string, expectTagged bool) {
 			"user created thin pool must not be tagged as managed")
 	}
 }
+
+// execOnNode runs a command as root on the given k8s node. Multi-node minikube
+// clusters execute it inside the node's openebs-lvm-plugin container (which has
+// the LVM tools); the default single-node path keeps using sudo on the host.
+func execOnNode(node, cmd string, args ...string) ([]byte, []byte, error) {
+	if os.Getenv("E2E_NODE_EXEC") == "minikube" {
+		// The minikube node image has no LVM tools; run inside the privileged
+		// openebs node plugin container instead.
+		getArgs := []string{"get", "pods", "-n", "openebs", "-l", "app=openebs-lvm-node",
+			"--field-selector", "spec.nodeName=" + node,
+			"-o", "jsonpath={.items[0].metadata.name}"}
+		podOut, _, err := execAtLocal("kubectl", nil, getArgs...)
+		if err != nil {
+			return nil, nil, err
+		}
+		podName := strings.TrimSpace(string(podOut))
+		if podName == "" {
+			return nil, nil, fmt.Errorf("no openebs-lvm-node pod on node %s", node)
+		}
+		execArgs := []string{"exec", "-n", "openebs", podName, "-c", "openebs-lvm-plugin", "--", cmd}
+		execArgs = append(execArgs, args...)
+		return execAtLocal("kubectl", nil, execArgs...)
+	}
+	return execAtLocal("sudo", nil, append([]string{cmd}, args...)...)
+}
+
+// createPVOnNode creates a loop-device backed PV on the given node and returns
+// the loop device path. It mirrors createPV, but every command runs on the node
+// instead of the host.
+func createPVOnNode(node string, size int) string {
+	ginkgo.By(fmt.Sprintf("Creating PV on node %s", node))
+
+	mktempArgs := []string{"-t", "openebs_lvm_localpv_disk_XXXXX", "--dry-run"}
+	if dataDir := os.Getenv("DATA_DIR"); dataDir != "" {
+		mktempArgs = append(mktempArgs, "-p", dataDir)
+	}
+	file, _, err := execOnNode(node, "mktemp", mktempArgs...)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "mktemp on node failed")
+	backingFile := strings.TrimSpace(string(file))
+
+	_, _, err = execOnNode(node, "truncate", "-s", strconv.Itoa(size)+"G", backingFile)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "truncate on node failed")
+
+	// Minikube node containers have no udev: loop device nodes are not
+	// auto-created after losetup allocates them. Create the nodes up front.
+	// mknod on an existing node fails, which is fine; ignore it.
+	for i := 0; i < 8; i++ {
+		_, _, _ = execOnNode(node, "mknod", "-m", "666",
+			fmt.Sprintf("/dev/loop%d", i), "b", "7", strconv.Itoa(i))
+	}
+
+	stdout, _, err := execOnNode(node, "losetup", "-f", backingFile, "--show")
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "loop device create on node failed")
+	device := strings.TrimSpace(string(stdout))
+
+	_, _, err = execOnNode(node, "pvcreate", device)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "pvcreate on node failed")
+	return device
+}
+
+// createVgOnNode creates a VG on the given node.
+func createVgOnNode(node, name, device string) {
+	ginkgo.By(fmt.Sprintf("Creating VG %s on node %s", name, node))
+	_, _, err := execOnNode(node, "vgcreate", name, device)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "vgcreate on node failed")
+}
+
+// removeVgOnNode removes a VG from the given node.
+func removeVgOnNode(node, name string) {
+	ginkgo.By(fmt.Sprintf("Removing VG %s from node %s", name, node))
+	_, _, err := execOnNode(node, "vgremove", name, "-y")
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "vgremove on node failed")
+}
+
+// removePVOnNode removes a PV, its loop device and the backing file on the
+// given node.
+func removePVOnNode(node, device string) {
+	ginkgo.By(fmt.Sprintf("Removing PV %s from node %s", device, node))
+	_, _, err := execOnNode(node, "pvremove", device, "-y")
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "pvremove on node failed")
+
+	stdout, _, err := execOnNode(node, "losetup", device, "-O", "BACK-FILE", "--noheadings")
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "losetup query on node failed")
+	backingFile := strings.TrimSpace(string(stdout))
+
+	_, _, err = execOnNode(node, "losetup", "-d", device)
+	gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "loop device remove on node failed")
+	if backingFile != "" {
+		_, _, err = execOnNode(node, "rm", "-f", backingFile)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "backing file remove on node failed")
+	}
+}

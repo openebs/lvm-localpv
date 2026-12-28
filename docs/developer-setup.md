@@ -193,6 +193,36 @@ The ci tests perform a more comprehensive testing, we need to make use of a [Kub
 Sadly at this point in time, the ci tests expect to be running on a throw-away single node [K8s] cluster. \
 This means your development/testing system must be running on this very same node. \
 
+### Multi-node placement e2e
+
+The placement node-pinning specs need a multi-node cluster. A helper script creates a
+two-node minikube cluster and runs only those specs:
+
+```sh
+$ make minikube-multinode-ci
+```
+
+It builds the driver image with docker (or podman when docker is absent), loads it into
+both nodes, installs the chart and runs the `node pinning` Ginkgo specs. The container
+build tool is configurable:
+
+```sh
+$ CONTAINER_TOOL=podman make minikube-multinode-ci
+```
+
+The helper uses minikube's `kvm2` driver because each node needs its own kernel: the
+spec creates a VG with the same name on both nodes. Container-based minikube nodes
+(and other container-based clusters such as kind or k3d) share the host kernel's loop
+devices and LVM state, so they cannot run this spec. The `none` driver is single-node.
+
+The host therefore needs hardware virtualization, `/dev/kvm`, QEMU and libvirt. On a
+cloud VM, nested virtualization must be enabled. Your user needs read/write access to
+`/dev/kvm`; on Linux this is typically granted with `sudo usermod -aG kvm,libvirt $USER`
+followed by a new login session. The helper fails before creating a cluster with a
+specific error if these requirements are not met; it never silently skips the test.
+
+On a single-node cluster the spec skips itself; the regular `make ci` path is unchanged.
+
 ### Kubernetes Clusters
 
 We suggest a few options for this:

@@ -61,6 +61,14 @@ type VolController struct {
 	// VolSynced is used for caches sync to get populated
 	VolSynced cache.InformerSynced
 
+	// volIndexer is the shared informer indexer. It backs the placement
+	// group lookups (PlacementGroupIndex) used to resolve peer occupancy.
+	volIndexer cache.Indexer
+
+	// placementMem stores in-memory reservations and tombstones for
+	// placement groups. It also owns the per-group selection locks.
+	placementMem *placementMemory
+
 	// workqueue is a rate limited work queue. This is used to queue work to be
 	// processed instead of performing it as soon as a change happens. This
 	// means we can ensure we only process a fixed amount of resources at a
@@ -87,12 +95,23 @@ func newVolController(kubeClient kubernetes.Interface, client dynamic.Interface,
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: kubeClient.CoreV1().Events("")})
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: controllerAgentName})
 
+	// Register the placement index before the controller is built. A failure
+	// here must fail startup: without the index, required placement policies
+	// cannot resolve peers and would have to fail closed anyway.
+	if err := volInformer.AddIndexers(map[string]cache.IndexFunc{
+		PlacementGroupIndex: placementGroupIndexFunc,
+	}); err != nil {
+		return nil, errors.Wrap(err, "failed to add placement index for lvm volume controller")
+	}
+
 	klog.Infof("Creating lvm volume controller object")
 	volCtrller := &VolController{
 		kubeclientset: kubeClient,
 		clientset:     client,
 		VolLister:     dynamiclister.New(volInformer.GetIndexer(), volresource),
 		VolSynced:     volInformer.HasSynced,
+		volIndexer:    volInformer.GetIndexer(),
+		placementMem:  newPlacementMemory(time.Now),
 		workqueue: workqueue.NewTypedRateLimitingQueueWithConfig(rateLimiter,
 			workqueue.TypedRateLimitingQueueConfig[any]{Name: "Vol"}),
 		recorder: recorder,
