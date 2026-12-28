@@ -1243,13 +1243,14 @@ func ListLVMVolumeGroup(reloadCache bool) ([]apis.VolumeGroup, error) {
 //
 // Example: pvc-f147582c-adbd-4015-8ca9-fe3e0a4c2452(lv_name) -> dm-0(device)
 func getLvDeviceName(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
 	dmPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		klog.Errorf("failed to resolve device mapper from lv path %v: %v", path, err)
 		return "", err
 	}
-	deviceName := strings.Split(dmPath, "/")
-	return deviceName[len(deviceName)-1], nil
+	return filepath.Base(dmPath), nil
 }
 
 // To parse the output of lvs command and store it in LogicalVolume
@@ -1406,12 +1407,18 @@ func decodeLvsJSON(raw []byte) ([]LogicalVolume, error) {
 		if lv, err = parseLogicalVolume(item); err != nil {
 			return lvs, err
 		}
-		deviceName, err := getLvDeviceName(lv.Path)
-		if err != nil {
-			klog.Error(err)
-			return nil, err
+		if lv.ActiveStatus != "" && lv.Path != "" {
+			deviceName, err := getLvDeviceName(lv.Path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					klog.V(2).Infof("lv %s path %q does not exist (inactive, remote-only, or removed); leaving device empty", lv.FullName, lv.Path)
+				} else {
+					klog.Warningf("failed to resolve device mapper for lv %s (%q): %v", lv.FullName, lv.Path, err)
+				}
+			} else {
+				lv.Device = deviceName
+			}
 		}
-		lv.Device = deviceName
 		lvs = append(lvs, lv)
 	}
 	return lvs, nil
