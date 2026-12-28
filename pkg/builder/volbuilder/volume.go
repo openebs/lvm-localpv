@@ -145,6 +145,12 @@ func (b *Builder) WithThinPoolName(thinPoolName string) *Builder {
 	return b
 }
 
+// WithWipeOnDelete sets how the data blocks are cleared when the volume is deleted
+func (b *Builder) WithWipeOnDelete(wipeOnDelete string) *Builder {
+	b.volume.Object.Spec.WipeOnDelete = wipeOnDelete
+	return b
+}
+
 // WithVolGroup sets volume group name for creating volume
 func (b *Builder) WithVolGroup(vg string) *Builder {
 	if vg == "" {

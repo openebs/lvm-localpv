@@ -96,6 +96,14 @@ type VolumeInfo struct {
 	// the default "<volgroup>_thinpool".
 	ThinPoolName string `json:"thinPoolName,omitempty"`
 
+	// WipeOnDelete selects how the data blocks of a thick volume are cleared
+	// when the volume is deleted. "discard" makes lvremove discard the blocks,
+	// which only clears them on devices that return zeroes after a discard.
+	// "zero" zeroes the volume before it is removed. If not set or "none",
+	// the blocks keep their content and a later volume can read it.
+	// +kubebuilder:validation:Enum=none;discard;zero
+	WipeOnDelete string `json:"wipeOnDelete,omitempty"`
+
 	// Source defines the data source from which the volume should be created.
 	// It can reference either a snapshot or an existing volume.
 	// If not specified, a standard LVM volume will be created.
@@ -143,4 +151,11 @@ const (
 	// InsufficientCapacity represent lvm vg doesn't
 	// have enough capacity to fit the lv request.
 	InsufficientCapacity VolumeErrorCode = "InsufficientCapacity"
+)
+
+// Values of the wipeOnDelete storage class parameter and LVMVolume spec field.
+const (
+	WipeOnDeleteNone    = "none"
+	WipeOnDeleteDiscard = "discard"
+	WipeOnDeleteZero    = "zero"
 )

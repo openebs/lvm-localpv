@@ -45,6 +45,9 @@ type VolumeParams struct {
 	// ThinPoolName is the existing thin pool to create thin volumes on.
 	// Defaults to "<vg>_thinpool" when empty.
 	ThinPoolName string
+	// WipeOnDelete selects how a thick volume is cleared on delete,
+	// one of "none" (default), "discard" or "zero".
+	WipeOnDelete string
 	// extra optional metadata passed by external provisioner
 	// if enabled. See --extra-create-metadata flag for more details.
 	// https://github.com/kubernetes-csi/external-provisioner#recommended-optional-arguments
@@ -128,6 +131,7 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 		"shared":        &params.Shared,
 		"thinprovision": &params.ThinProvision,
 		"thinpoolname":  &params.ThinPoolName,
+		"wipeondelete":  &params.WipeOnDelete,
 	}
 	for key, param := range stringParams {
 		value, ok := m[key]
@@ -139,6 +143,12 @@ func NewVolumeParams(m map[string]string) (*VolumeParams, error) {
 
 	if params.ThinPoolName != "" && params.ThinProvision != "yes" {
 		return nil, fmt.Errorf("thinPoolName %q requires thinProvision to be \"yes\"", params.ThinPoolName)
+	}
+
+	if params.WipeOnDelete != "" {
+		if err := validateWipeOnDelete(params.WipeOnDelete, params.ThinProvision); err != nil {
+			return nil, err
+		}
 	}
 
 	params.PVCName = m["csi.storage.k8s.io/pvc/name"]
@@ -185,6 +195,41 @@ func NewSnapshotParams(m map[string]string) (*SnapshotParams, error) {
 	}
 
 	return params, nil
+}
+
+// wipeOnDeleteVACKey is the VolumeAttributesClass parameter that sets
+// wipeOnDelete on a volume. It overrides the storage class value.
+const wipeOnDeleteVACKey = "wipeOnDelete"
+
+func validateWipeOnDelete(wipeOnDelete, thinProvision string) error {
+	switch wipeOnDelete {
+	case apis.WipeOnDeleteNone:
+		return nil
+	case apis.WipeOnDeleteDiscard, apis.WipeOnDeleteZero:
+	default:
+		return fmt.Errorf("invalid wipeOnDelete %q: must be \"none\", \"discard\" or \"zero\"", wipeOnDelete)
+	}
+	// a thin volume returns its blocks to the thin pool, there is no extent of its own to clear
+	if strings.TrimSpace(thinProvision) == "yes" {
+		return fmt.Errorf("wipeOnDelete %q can't be set when thinProvision is \"yes\"", wipeOnDelete)
+	}
+	return nil
+}
+
+// splitWipeOnDelete takes wipeOnDelete out of the VolumeAttributesClass
+// parameters. The remaining parameters are the QoS keys.
+func splitWipeOnDelete(m map[string]string) (wipeOnDelete string, present bool, qos map[string]string) {
+	wipeOnDelete, present = m[wipeOnDeleteVACKey]
+	if !present {
+		return "", false, m
+	}
+	qos = make(map[string]string, len(m)-1)
+	for key, value := range m {
+		if key != wipeOnDeleteVACKey {
+			qos[key] = value
+		}
+	}
+	return wipeOnDelete, true, qos
 }
 
 // NewQoSParams parses and validates VAC mutable parameters into qosParams:

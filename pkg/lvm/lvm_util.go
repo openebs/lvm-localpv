@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/creack/pty"
@@ -49,6 +50,8 @@ const (
 
 	// BlockCleanerCommand is the command used to clean filesystem on the device
 	BlockCleanerCommand = "wipefs"
+	// BlockDiscardCommand is the command used to zero the device on delete
+	BlockDiscardCommand = "blkdiscard"
 	// Block ID
 	BlockIdCommand = "blkid"
 	// btrfs tune command to change UUID
@@ -62,11 +65,12 @@ const (
 	VGCreate = "vgcreate"
 	VGList   = "vgs"
 
-	LVCreate = "lvcreate"
-	LVRemove = "lvremove"
-	LVExtend = "lvextend"
-	LVChange = "lvchange"
-	LVList   = "lvs"
+	LVCreate  = "lvcreate"
+	LVRemove  = "lvremove"
+	LVExtend  = "lvextend"
+	LVChange  = "lvchange"
+	LVConvert = "lvconvert"
+	LVList    = "lvs"
 
 	PVList = "pvs"
 	PVScan = "pvscan"
@@ -78,6 +82,9 @@ const (
 	optUnits        = "--units"
 
 	reportFormatJSON = "json"
+
+	// lvs and vgs report value for a read-write volume or group
+	permWriteable = "writeable"
 	// ThinPoolKeepTag is the LVM tag which, when set on the
 	// <vg>_thinpool LV, prevents the driver from garbage collecting the pool
 	// once its last thin volume is removed.
@@ -88,12 +95,12 @@ const (
 
 var (
 	Enums = map[string][]string{
-		"lv_permissions":       {"unknown", "writeable", "read-only", "read-only-override"},
+		"lv_permissions":       {"unknown", permWriteable, "read-only", "read-only-override"},
 		"lv_when_full":         {"error", "queue"},
 		"raid_sync_action":     {"idle", "frozen", "resync", "recover", "check", "repair"},
 		"lv_health_status":     {"", "partial", "refresh needed", "mismatches exist"},
 		"vg_allocation_policy": {"normal", "contiguous", "cling", "anywhere", "inherited"},
-		"vg_permissions":       {"writeable", "read-only"},
+		"vg_permissions":       {permWriteable, "read-only"},
 	}
 )
 
@@ -317,7 +324,12 @@ func buildLVMDestroyArgs(vol *apis.LVMVolume) []string {
 
 	dev := GetVolumeDevPath(vol)
 
-	LVMVolArg = append(LVMVolArg, "-y", dev)
+	LVMVolArg = append(LVMVolArg, "-y")
+	if vol.Spec.WipeOnDelete == apis.WipeOnDeleteDiscard {
+		// the image carries its own lvm config, so the host's issue_discards never applies here
+		LVMVolArg = append(LVMVolArg, "--config", "devices/issue_discards=1")
+	}
+	LVMVolArg = append(LVMVolArg, dev)
 
 	return LVMVolArg
 }
@@ -486,9 +498,25 @@ func DestroyVolume(vol *apis.LVMVolume) error {
 		return nil
 	}
 
+	zeroes := vol.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !is_thin
+	if zeroes {
+		// no snapshot of the volume is created from here until it is removed
+		defer snapshotOrigins.lock(volume)()
+		// checked before the first write, a write to the origin fills the snapshot
+		if err = refuseIfSnapshots(vol); err != nil {
+			return err
+		}
+	}
+
 	err = removeVolumeFilesystem(vol)
 	if err != nil {
 		return err
+	}
+
+	if zeroes {
+		if err = zeroDevice(GetVolumeDevPath(vol)); err != nil {
+			return err
+		}
 	}
 
 	args := buildLVMDestroyArgs(vol)
@@ -968,7 +996,11 @@ func buildLVMSnapDestroyArgs(snap *apis.LVMSnapshot) []string {
 
 	dev := DevPath + snap.Spec.VolGroup + "/" + getLVMSnapName(snap.Name)
 
-	LVMSnapArg = append(LVMSnapArg, "-y", dev)
+	LVMSnapArg = append(LVMSnapArg, "-y")
+	if snap.Spec.WipeOnDelete == apis.WipeOnDeleteDiscard {
+		LVMSnapArg = append(LVMSnapArg, "--config", "devices/issue_discards=1")
+	}
+	LVMSnapArg = append(LVMSnapArg, dev)
 
 	return LVMSnapArg
 }
@@ -979,6 +1011,8 @@ func CreateSnapshot(snap *apis.LVMSnapshot) error {
 	volume := snap.Labels[LVMVolKey]
 
 	snapVolume := snap.Spec.VolGroup + "/" + getLVMSnapName(snap.Name)
+
+	defer snapshotOrigins.lock(snap.Spec.VolGroup + "/" + volume)()
 
 	args := buildLVMSnapCreateArgs(snap)
 	out, _, err := RunCommandSplit(LVCreate, args...)
@@ -1008,6 +1042,13 @@ func DestroySnapshot(snap *apis.LVMSnapshot) error {
 		return nil
 	}
 
+	if snap.Spec.WipeOnDelete == apis.WipeOnDeleteZero && !snap.Spec.ThinProvision {
+		if err = zeroSnapshot(snap); err != nil {
+			klog.Errorf("lvm: could not zero snapshot %s: %v", snapVolume, err)
+			return err
+		}
+	}
+
 	args := buildLVMSnapDestroyArgs(snap)
 	out, _, err := RunCommandSplit(LVRemove, args...)
 
@@ -1019,6 +1060,46 @@ func DestroySnapshot(snap *apis.LVMSnapshot) error {
 	klog.Infof("removed snapshot %s", snapVolume)
 	return nil
 
+}
+
+// zeroSnapshot zeroes the extents of a thick snapshot. They hold the blocks
+// that the source volume had when the snapshot was taken, and writes to the
+// snapshot device don't reach all of them, so the snapshot is first split
+// from its origin into a plain volume. A retry finds it already split.
+func zeroSnapshot(snap *apis.LVMSnapshot) error {
+	vg, name := snap.Spec.VolGroup, getLVMSnapName(snap.Name)
+	lv := vg + "/" + name
+
+	selector := fmt.Sprintf("vg_name=%q && lv_name=%q", vg, name)
+	report, stderr, err := RunCommandSplit(LVList, "--noheadings", "--separator", "|",
+		"-o", "origin,lv_permissions", "-S", selector)
+	if err != nil {
+		return newExecError(stderr, err)
+	}
+	origin, permissions, found := strings.Cut(strings.TrimSpace(string(report)), "|")
+	if !found {
+		return fmt.Errorf("lvm: unexpected lvs output for snapshot %s: %q", lv, report)
+	}
+	if origin != "" {
+		if _, stderr, err := RunCommandSplit(LVConvert, "-y", "--splitsnapshot", lv); err != nil {
+			return newExecError(stderr, err)
+		}
+	}
+	if _, stderr, err := RunCommandSplit(LVChange, buildSnapWritableArgs(lv, permissions)...); err != nil {
+		return newExecError(stderr, err)
+	}
+	return zeroDevice(DevPath + lv)
+}
+
+// buildSnapWritableArgs activates the split snapshot and makes it writable.
+// The snapshot was created read-only. lvchange fails on a permission that is
+// already set, which a retry after a failed zeroing would hit.
+func buildSnapWritableArgs(lv, permissions string) []string {
+	args := []string{"-y", "-ay"}
+	if permissions != permWriteable {
+		args = append(args, "--permission", "rw")
+	}
+	return append(args, lv)
 }
 
 // getSnapName is used to remove the snapshot prefix from the snapname. since names starting
@@ -1647,6 +1728,89 @@ func removeVolumeFilesystem(lvmVolume *apis.LVMVolume) error {
 		)
 	}
 	klog.V(4).Infof("Successfully wiped filesystem on device path: %s", devicePath)
+	return nil
+}
+
+// snapshotOrigins serializes snapshot creation with the zeroing deletion of
+// the origin volume. A snapshot created while its origin is zeroed would
+// hold old blocks and be removed together with the origin, not zeroed.
+var snapshotOrigins = keyedMutex{held: map[string]*keyedMutexEntry{}}
+
+type keyedMutexEntry struct {
+	mu      sync.Mutex
+	waiters int
+}
+
+type keyedMutex struct {
+	mu   sync.Mutex
+	held map[string]*keyedMutexEntry
+}
+
+// lock blocks until the key is free and returns the function that unlocks it
+func (k *keyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	entry, ok := k.held[key]
+	if !ok {
+		entry = &keyedMutexEntry{}
+		k.held[key] = entry
+	}
+	entry.waiters++
+	k.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		k.mu.Lock()
+		entry.waiters--
+		if entry.waiters == 0 {
+			delete(k.held, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+// hasSnapshots tells whether the lvm volume is the origin of any snapshot
+func hasSnapshots(vol *apis.LVMVolume) (bool, error) {
+	selector := fmt.Sprintf("vg_name=%q && origin=%q", vol.Spec.VolGroup, vol.Name)
+	out, stderr, err := RunCommandSplit(LVList, "--noheadings", "-o", "lv_name", "-S", selector)
+	if err != nil {
+		return false, newExecError(stderr, err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// refuseIfSnapshots returns an error while the lvm volume has snapshots:
+// lvremove would take them with it, without zeroing their extents
+func refuseIfSnapshots(vol *apis.LVMVolume) error {
+	snapshots, err := hasSnapshots(vol)
+	if err != nil {
+		return err
+	}
+	if snapshots {
+		return fmt.Errorf("lvm: volume %s/%s has snapshots, delete them before the volume so that they are zeroed",
+			vol.Spec.VolGroup, vol.Name)
+	}
+	return nil
+}
+
+// zeroDevice zeroes every block of the device, so that a volume created
+// later on the same extents can't read its data
+func zeroDevice(devicePath string) error {
+	// -z    zero-fill rather than discard; the kernel falls back to writing
+	//       zeroes when the device has no fast way to do it
+	// no -f, so that blkdiscard opens the device exclusively and fails when
+	// it is still in use
+	// Command: blkdiscard -z /dev/mapper/lvmvg-volume1
+	output, err := exec.Command(BlockDiscardCommand, "-z", devicePath).CombinedOutput()
+	if err != nil {
+		return errors.Wrapf(
+			err,
+			"failed to zero device path: %s resp: %s",
+			devicePath,
+			string(output),
+		)
+	}
+	klog.Infof("lvm: zeroed %s before its deletion", devicePath)
 	return nil
 }
 
