@@ -98,6 +98,7 @@ spec:
           image: {{ include "lvmlocalpv.common.image" (dict "imageRoot" .Values.lvmController.snapshotController.image "global" .Values.global) | quote }}
           args:
             - "--v={{ .Values.lvmController.logLevel }}"
+            - "--feature-gates=CSIVolumeGroupSnapshot=false"
             {{- if gt (int .Values.lvmController.replicas) 1 }}
             - "--leader-election=true"
             {{- end }}
