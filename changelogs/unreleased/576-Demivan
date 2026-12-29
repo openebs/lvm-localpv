@@ -1,0 +1,1 @@
+update the CSI sidecars to their latest versions, and keep the CSIVolumeGroupSnapshot feature gate of the snapshot-controller off
