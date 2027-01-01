@@ -45,7 +45,7 @@ jobs:
           echo "args=$(make -s golangci-lint-args)" >> "$GITHUB_OUTPUT"
 
       - name: Lint Check
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: ${{ steps.golangci-lint.outputs.version }}
           args: ${{ steps.golangci-lint.outputs.args }}
