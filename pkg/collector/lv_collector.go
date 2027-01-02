@@ -118,6 +118,10 @@ func (c *lvCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.lvMetadataSizeMetric
 	ch <- c.lvMetadataUsedPercentMetric
 	ch <- c.lvSnapshotUsedPercentMetric
+	ch <- c.lvRiopsLimitMetric
+	ch <- c.lvWiopsLimitMetric
+	ch <- c.lvRbpsLimitMetric
+	ch <- c.lvWbpsLimitMetric
 }
 
 func (c *lvCollector) Collect(ch chan<- prometheus.Metric) {
